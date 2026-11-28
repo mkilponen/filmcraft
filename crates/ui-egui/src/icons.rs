@@ -16,6 +16,10 @@ pub enum Icon {
     Remix,
     /// Two clips trading places: the cuts stay, the shots swap.
     Shuffle,
+    /// A stamp the width of one note: a block, a stem, and a note head.
+    Stamp,
+    /// A clip beside a die. A click swaps that clip for a random imported video.
+    Randomize,
     Razor,
     Slip,
     Slide,
@@ -296,6 +300,20 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.fill(&[(12.0, 8.0), (10.0, 6.5), (10.0, 9.5)]);
             pen.line(&[(12.0, 9.0), (5.0, 9.0)]);
             pen.fill(&[(4.0, 9.0), (6.0, 7.5), (6.0, 10.5)]);
+        }
+        Stamp => {
+            // A stamp: the block is the region, the stem and head are the note it is set to.
+            pen.rect(2.0, 2.0, 14.0, 14.0);
+            pen.line(&[(7.0, 11.0), (7.0, 5.0)]);
+            pen.line(&[(7.0, 5.0), (11.0, 7.0)]);
+            pen.fill(&[(5.0, 11.0), (7.0, 9.0), (9.0, 11.0), (7.0, 13.0)]);
+        }
+        Randomize => {
+            // A clip and a die. The die is the random imported video a click puts in that clip.
+            pen.rect(1.0, 3.0, 9.0, 13.0);
+            pen.rect(10.0, 2.0, 15.0, 7.0);
+            pen.dot(11.5, 3.5, 0.6);
+            pen.dot(13.5, 5.5, 0.6);
         }
         Razor => {
             pen.closed(&[(2.5, 5.0), (13.5, 5.0), (13.5, 11.0), (2.5, 11.0)]);
@@ -848,6 +866,8 @@ mod tests {
         RateStretch,
         Remix,
         Shuffle,
+        Stamp,
+        Randomize,
         Razor,
         Slip,
         Slide,

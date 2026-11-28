@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
 pub mod aaf_omf;
+pub mod align_rhythm;
 pub mod autosave;
 pub mod captions;
 pub mod clip_ops;
@@ -39,7 +40,6 @@ pub mod narration;
 mod palette;
 pub mod panels;
 pub mod paste_media;
-pub mod pearl;
 pub mod perf;
 pub mod presets;
 pub mod previews;
@@ -48,6 +48,7 @@ pub mod project_manager;
 pub mod project_panel;
 pub mod project_tools;
 pub mod proxies;
+pub mod region_stamp;
 pub mod relink;
 pub mod remix;
 pub mod scene_detect;
@@ -60,8 +61,10 @@ pub mod shortcuts;
 pub mod shuffle;
 pub mod source_monitor;
 pub mod sync;
+pub mod touchdesigner;
 pub mod transcript;
 pub mod trim;
+pub mod video_generator;
 pub mod voiceover;
 
 use std::sync::Arc;

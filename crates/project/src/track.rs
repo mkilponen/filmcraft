@@ -63,6 +63,8 @@ fn is_zero_stream(stream: &usize) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackItem {
     pub id: ClipId,
+    /// Project item this shot plays. Pieces of one razor cut share it; that id, walked through
+    /// subclips, is the shot's source parent (`Project::source_parent`).
     pub item: ItemId,
     pub name: String,
     pub label: Label,

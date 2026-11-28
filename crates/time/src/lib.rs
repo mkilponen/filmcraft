@@ -640,12 +640,21 @@ pub fn beat_at(tick: Tick, bpm: f64) -> Option<i64> {
 
 /// How many times a beat is split for the timeline grid: once for 8th notes, again for 16ths.
 pub const SIXTEENTHS_PER_BEAT: i64 = 4;
+/// 32nd notes in one beat. Two of them are a 16th, and thirty-two of them are one 4/4 bar.
+pub const THIRTY_SECONDS_PER_BEAT: i64 = 8;
 
 /// Timeline ticks in one 16th note at `bpm`. A beat and an 8th note fall on the same grid.
 /// `None` when `bpm` is not a usable tempo.
 pub fn ticks_per_sixteenth(bpm: f64) -> Option<i64> {
     let per = ticks_per_beat(bpm)?;
     let step = (per as f64 / SIXTEENTHS_PER_BEAT as f64).round();
+    if step < 1.0 || step > i64::MAX as f64 { None } else { Some(step as i64) }
+}
+
+/// Timeline ticks in one 32nd note at `bpm`. `None` when `bpm` is not a usable tempo.
+pub fn ticks_per_thirty_second(bpm: f64) -> Option<i64> {
+    let per = ticks_per_beat(bpm)?;
+    let step = (per as f64 / THIRTY_SECONDS_PER_BEAT as f64).round();
     if step < 1.0 || step > i64::MAX as f64 { None } else { Some(step as i64) }
 }
 

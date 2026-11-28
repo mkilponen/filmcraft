@@ -39,10 +39,11 @@ fn shortcut_text(app: &FilmcraftApp, tool: Tool) -> Option<String> {
 }
 
 fn tooltip(app: &FilmcraftApp, tool: Tool) -> String {
-    let label = app.ui.language.tr(tool.label());
+    let name = app.ui.language.tr(tool.label());
+    let label = if tool == Tool::RegionStamp { format!("{name}: {}", crate::panels::region_stamp::caption(&app.ui.stamp_note)) } else { name.to_string() };
     match shortcut_text(app, tool) {
         Some(keys) => format!("{label} ({keys})"),
-        None => label.to_owned(),
+        None => label,
     }
 }
 
@@ -92,7 +93,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ui.painter().add(egui::Shape::convex_polygon(vec![c, c - vec2(5.0, 0.0), c - vec2(0.0, 5.0)], t.text_dim, egui::Stroke::NONE));
         }
         let held = ui.data(|d| d.get_temp::<egui::Id>(held_id)) == Some(resp.id);
-        if resp.clicked() && !held {
+        if resp.clicked() && !held && !(group.len() == 1 && group[0] == Tool::RegionStamp) {
             crate::panels::shuffle::on_tool_picked(app, current).ok();
         }
         if group.len() > 1 {
@@ -127,6 +128,57 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         ui.close();
                     }
                 }
+            });
+        }
+        if group.len() == 1 && group[0] == Tool::RegionStamp {
+            let cog = Rect::from_min_size(r.right_bottom() - vec2(13.0, 13.0), vec2(12.0, 12.0));
+            let cog_resp = ui.interact(cog, egui::Id::unique("tool-region-stamp-cog"), Sense::click());
+            let at = cog_resp.interact_pointer_pos().or(resp.interact_pointer_pos());
+            let cog_click = cog_resp.clicked() || (resp.clicked() && at.is_some_and(|p| cog.contains(p)));
+            ui.painter().circle_filled(cog.center(), 7.0, if cog_resp.hovered() { t.hover } else { t.panel_bg });
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(cog.center(), vec2(11.0, 11.0)),
+                icons::Icon::Gear,
+                if active { egui::Color32::WHITE } else { t.icon },
+            );
+            app.auto.add_response("tools.regionStamp.cog", &cog_resp, "Stamp settings");
+            if resp.clicked() && !cog_click && !held {
+                crate::panels::shuffle::on_tool_picked(app, current).ok();
+            }
+            // The cog toggles the menu. The main button only turns the stamp on and off.
+            let toggle = cog_click.then_some(egui::SetOpenCommand::Toggle);
+            egui::Popup::menu(&cog_resp).open_memory(toggle).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                for note in crate::panels::region_stamp::NOTES {
+                    let on = app.ui.stamp_note == note;
+                    let label = crate::panels::region_stamp::caption(note);
+                    let row = ui.selectable_label(on, label.clone());
+                    app.auto.add_response(&format!("tools.regionStamp.{note}"), &row, &label);
+                    if row.clicked() {
+                        crate::panels::region_stamp::set_note(app, note).ok();
+                    }
+                }
+                ui.separator();
+                ui.label(tl!("Clip density"));
+                let density = ui.add(egui::Slider::new(&mut app.ui.stamp_density, 0.0..=100.0).step_by(1.0));
+                app.auto.add_response("tools.regionStamp.density", &density, &format!("{:.0}", app.ui.stamp_density));
+                ui.label(tl!("At 10%, a clip may last 2 bars and is never cut shorter than a quarter note."));
+                ui.separator();
+                let alternate = ui.checkbox(&mut app.ui.stamp_alternate, tl!("Alternate randomly"));
+                app.auto.add_response("tools.regionStamp.alternate", &alternate, "Alternate randomly");
+                ui.label(tl!("Note"));
+                ui.add_enabled_ui(app.ui.stamp_alternate, |ui| {
+                    for note in crate::panels::region_stamp::ALTERNATE_NOTES {
+                        let on = app.ui.stamp_alternate_note == note;
+                        let label = crate::panels::region_stamp::caption(note);
+                        let row = ui.selectable_label(on, label.clone());
+                        app.auto.add_response(&format!("tools.regionStamp.alternate.{note}"), &row, &label);
+                        if row.clicked() {
+                            app.ui.stamp_alternate_note = note.to_string();
+                        }
+                    }
+                });
+                ui.label(tl!("The section is cut into that note. The first piece stays. The second, fourth, and sixth are a random imported video."));
             });
         }
     }

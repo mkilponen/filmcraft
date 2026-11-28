@@ -69,6 +69,23 @@ impl Project {
         }
     }
 
+    /// The original source of a timeline clip.
+    ///
+    /// Razor copies the clip and leaves `item` untouched, so every piece of one video shares
+    /// this id. A subclip walks to the item it was cut from. A cycle or a chain longer than 16
+    /// stops at the last item reached. A missing id is its own source.
+    pub fn source_parent(&self, item: ItemId) -> ItemId {
+        let mut id = item;
+        for _ in 0..16 {
+            let Some(pi) = self.item(id) else { return id };
+            match &pi.kind {
+                ItemKind::Subclip { parent, .. } if *parent != id => id = *parent,
+                _ => return id,
+            }
+        }
+        id
+    }
+
     /// Resolve media through at most sixteen items, preserving the outermost subclip range.
     /// Missing parents, cycles and longer chains are unavailable media.
     pub fn resolve_media(&self, item: ItemId) -> Option<(ItemId, &MediaClip, Option<TimeRange>)> {

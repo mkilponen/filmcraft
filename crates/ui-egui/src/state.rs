@@ -18,6 +18,10 @@ pub enum Tool {
     Remix,
     /// Highlight video clips, then press again to swap their shots without moving the cuts.
     ClipShuffler,
+    /// One musical note wide. A click cuts and randomizes the video under it; click the tool again for the next note.
+    RegionStamp,
+    /// While on, a click replaces that video clip with a random imported video. Click the tool again to turn it off.
+    RandomizeClip,
     Razor,
     Slip,
     Slide,
@@ -31,7 +35,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 18] = [
+    pub const ALL: [Tool; 20] = [
         Tool::Selection,
         Tool::TrackSelectForward,
         Tool::TrackSelectBackward,
@@ -40,6 +44,8 @@ impl Tool {
         Tool::RateStretch,
         Tool::Remix,
         Tool::ClipShuffler,
+        Tool::RegionStamp,
+        Tool::RandomizeClip,
         Tool::Razor,
         Tool::Slip,
         Tool::Slide,
@@ -61,6 +67,8 @@ impl Tool {
             Tool::RateStretch => "Rate Stretch Tool",
             Tool::Remix => "Remix Tool",
             Tool::ClipShuffler => "Clip Shuffler",
+            Tool::RegionStamp => "Region Stamp",
+            Tool::RandomizeClip => "Randomize Clip",
             Tool::Razor => "Razor Tool",
             Tool::Slip => "Slip Tool",
             Tool::Slide => "Slide Tool",
@@ -84,6 +92,8 @@ impl Tool {
             Tool::RateStretch => "tool.rateStretch",
             Tool::Remix => "tool.remix",
             Tool::ClipShuffler => "tool.clipShuffler",
+            Tool::RegionStamp => "tool.regionStamp",
+            Tool::RandomizeClip => "tool.randomizeClip",
             Tool::Razor => "tool.razor",
             Tool::Slip => "tool.slip",
             Tool::Slide => "tool.slide",
@@ -105,6 +115,8 @@ impl Tool {
             Tool::RateStretch => Icon::RateStretch,
             Tool::Remix => Icon::Remix,
             Tool::ClipShuffler => Icon::Shuffle,
+            Tool::RegionStamp => Icon::Stamp,
+            Tool::RandomizeClip => Icon::Randomize,
             Tool::Razor => Icon::Razor,
             Tool::Slip => Icon::Slip,
             Tool::Slide => Icon::Slide,
@@ -131,6 +143,8 @@ impl Tool {
             vec![Tool::Ripple, Tool::Rolling, Tool::RateStretch, Tool::Remix],
             vec![Tool::Razor],
             vec![Tool::ClipShuffler],
+            vec![Tool::RegionStamp],
+            vec![Tool::RandomizeClip],
             vec![Tool::Slip, Tool::Slide],
             vec![Tool::Pen, Tool::Rectangle, Tool::Ellipse],
             vec![Tool::Hand, Tool::Zoom],
@@ -462,6 +476,36 @@ pub struct UiState {
     /// Video clips highlighted by the Clip Shuffler. Empty outside that tool.
     #[serde(default)]
     pub shuffle_clips: Vec<u64>,
+    /// Width the region stamp covers: `bar4`, `bar3`, `bar2`, `bar`, or `quarter`.
+    #[serde(default = "one_bar")]
+    pub stamp_note: String,
+    /// 0–100. Low values allow clips up to two bars and never cut shorter than a quarter note.
+    #[serde(default = "half_stamp_density")]
+    pub stamp_density: f32,
+    /// Cut the stamp into `stamp_alternate_note` and replace every odd piece.
+    #[serde(default)]
+    pub stamp_alternate: bool,
+    /// `bar`, `quarter`, `eighth`, or `sixteenth`. Used while `stamp_alternate` is on.
+    #[serde(default = "quarter_note")]
+    pub stamp_alternate_note: String,
+    /// 0–100. A rising bass column that crosses this line is a cut.
+    #[serde(default = "half_percent")]
+    pub preview_threshold_bass: f32,
+    /// 0–100. A rising mid column that crosses this line is a cut.
+    #[serde(default = "half_percent")]
+    pub preview_threshold_mids: f32,
+    /// 0–100. A rising treble column that crosses this line is a cut.
+    #[serde(default = "half_percent")]
+    pub preview_threshold_treble: f32,
+    /// Milliseconds before the same band may register another rising crossing. 10–2000.
+    #[serde(default = "release_ms")]
+    pub preview_release_ms: f32,
+    /// 0–100. Volume of the guide click while the song preview plays.
+    #[serde(default = "full_percent")]
+    pub preview_click_volume: f32,
+    /// 0–100. Volume of the song while the preview plays.
+    #[serde(default = "full_percent")]
+    pub preview_music_volume: f32,
     pub mode: Mode,
     pub workspace: String,
     /// The panel arrangement in use: craft-ui's frame tree and floating windows.
@@ -1006,6 +1050,30 @@ fn shown() -> bool {
     true
 }
 
+fn one_bar() -> String {
+    "bar".into()
+}
+
+fn half_stamp_density() -> f32 {
+    50.0
+}
+
+fn half_percent() -> f32 {
+    50.0
+}
+
+fn full_percent() -> f32 {
+    100.0
+}
+
+fn release_ms() -> f32 {
+    100.0
+}
+
+fn quarter_note() -> String {
+    "quarter".into()
+}
+
 fn captions_tab() -> String {
     "Captions".into()
 }
@@ -1024,6 +1092,16 @@ impl Default for UiState {
             language: crate::i18n::Language::default(),
             tool: Tool::Selection,
             shuffle_clips: Vec::new(),
+            stamp_note: one_bar(),
+            stamp_density: half_stamp_density(),
+            stamp_alternate: false,
+            stamp_alternate_note: quarter_note(),
+            preview_threshold_bass: half_percent(),
+            preview_threshold_mids: half_percent(),
+            preview_threshold_treble: half_percent(),
+            preview_release_ms: release_ms(),
+            preview_click_volume: full_percent(),
+            preview_music_volume: full_percent(),
             mode: Mode::Edit,
             workspace: "Editing".into(),
             closed_floating: vec![],

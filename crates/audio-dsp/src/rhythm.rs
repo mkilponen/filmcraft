@@ -95,6 +95,30 @@ pub fn map_transients(channels: &[&[f32]], sample_rate: u32, bpm: f64) -> Result
         return Err(RhythmError::TooLong);
     }
     let step = sixteenth_samples(sample_rate, bpm)?;
+    map_on_grid(channels, sample_rate, bpm, len, step)
+}
+
+/// [`map_transients`] snapped to a 32nd-note grid, so a hit between two 16ths stays there.
+pub fn map_thirty_seconds(channels: &[&[f32]], sample_rate: u32, bpm: f64) -> Result<TransientMap, RhythmError> {
+    if sample_rate == 0 || sample_rate > MAX_ANALYSIS_SAMPLE_RATE {
+        return Err(RhythmError::InvalidSampleRate);
+    }
+    if !bpm.is_finite() || !(1.0..=999.0).contains(&bpm) {
+        return Err(RhythmError::InvalidTempo);
+    }
+    let len = channels.iter().map(|c| c.len()).max().unwrap_or(0);
+    if len == 0 {
+        return Err(RhythmError::Empty);
+    }
+    if (len as u64) > u64::from(sample_rate).saturating_mul(MAX_ANALYSIS_SECONDS) {
+        return Err(RhythmError::TooLong);
+    }
+    let step = thirty_second_samples(sample_rate, bpm)?;
+    map_on_grid(channels, sample_rate, bpm, len, step)
+}
+
+fn map_on_grid(channels: &[&[f32]], sample_rate: u32, bpm: f64, len: usize, step: i64) -> Result<TransientMap, RhythmError> {
+    let step = step.max(1);
     let cells = match usize::try_from((len as i64).div_euclid(step).saturating_add(1)) {
         Ok(n) if n <= 200_000 => n,
         _ => return Err(RhythmError::TooLong),
@@ -138,6 +162,11 @@ pub fn map_transients(channels: &[&[f32]], sample_rate: u32, bpm: f64) -> Result
         }
     }
     Ok(TransientMap { sample_rate, bpm, step, transients })
+}
+
+/// One 32nd note, in samples, at `bpm`. Half of a 16th, so a 16th hit stays on the 16th grid.
+pub fn thirty_second_samples(sample_rate: u32, bpm: f64) -> Result<i64, RhythmError> {
+    Ok((sixteenth_samples(sample_rate, bpm)? / 2).max(1))
 }
 
 /// One 16th note, in samples, at `bpm`.
@@ -540,6 +569,89 @@ fn checked(channels: &[&[f32]], sample_rate: u32, bpm: f64) -> Result<(usize, i6
     Ok((len, step))
 }
 
+/// Where a slice-and-randomize pass cuts, in the same units as `step` (one 32nd note).
+/// Includes `0` and `len`.
+///
+/// Intensity `0` cuts every bar (32 steps). Intensity `1` advances one or two steps, and
+/// prefers a detected hit when only one of those two grid points is a hit. Between them the
+/// aim shrinks from a bar toward two steps and lands on the nearest hit. `hits` need not be
+/// sorted. The same inputs always give the same cuts.
+pub fn plan_slice(hits: &[i64], step: i64, intensity: f64, len: i64, seed: u64) -> Vec<i64> {
+    let step = step.max(1);
+    let len = len.max(0);
+    if len == 0 {
+        return vec![0];
+    }
+    let intensity = if intensity.is_finite() { intensity.clamp(0.0, 1.0) } else { 0.0 };
+    if intensity <= 0.0 {
+        return grid(step.saturating_mul(32), len);
+    }
+    let mut hits: Vec<i64> = hits.iter().copied().filter(|h| *h > 0 && *h < len).collect();
+    hits.sort_unstable();
+    hits.dedup();
+    if intensity >= 1.0 {
+        return fine_cuts(&hits, step, len, seed);
+    }
+    let aim = (32.0 + (2.0 - 32.0) * intensity).round().clamp(2.0, 32.0) as i64;
+    let span = aim.saturating_mul(step).max(step);
+    let mut cuts = vec![0i64];
+    let mut cursor = 0i64;
+    let limit = usize::try_from(len / step).unwrap_or(20_000).saturating_add(2).min(20_000);
+    while cursor < len && cuts.len() < limit {
+        let target = cursor.saturating_add(span);
+        if target >= len {
+            cuts.push(len);
+            break;
+        }
+        let end = nearest_hit(&hits, cursor, target).unwrap_or(target).min(len);
+        if end <= cursor {
+            cuts.push(len);
+            break;
+        }
+        cuts.push(end);
+        cursor = end;
+    }
+    if cuts.last().copied().unwrap_or(0) < len {
+        cuts.push(len);
+    }
+    cuts
+}
+
+fn fine_cuts(hits: &[i64], step: i64, len: i64, seed: u64) -> Vec<i64> {
+    let mut state = seed;
+    let mut cuts = vec![0i64];
+    let mut cursor = 0i64;
+    while cursor < len && cuts.len() < 20_000 {
+        let one = cursor.saturating_add(step);
+        if one >= len {
+            cuts.push(len);
+            break;
+        }
+        let two = cursor.saturating_add(step.saturating_mul(2));
+        let on_one = hits.binary_search(&one).is_ok();
+        let on_two = two < len && hits.binary_search(&two).is_ok();
+        let steps = match (on_one, on_two) {
+            (true, false) => 1,
+            (false, true) => 2,
+            _ => {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if state.is_multiple_of(2) { 1 } else { 2 }
+            }
+        };
+        let end = cursor.saturating_add(step.saturating_mul(steps));
+        if end >= len || end <= cursor {
+            cuts.push(len);
+            break;
+        }
+        cuts.push(end);
+        cursor = end;
+    }
+    if cuts.last().copied().unwrap_or(0) < len {
+        cuts.push(len);
+    }
+    cuts
+}
+
 fn grid(note: i64, len: i64) -> Vec<i64> {
     let mut cuts = vec![0i64];
     let mut t = note.max(1);
@@ -551,6 +663,119 @@ fn grid(note: i64, len: i64) -> Vec<i64> {
         cuts.push(len);
     }
     cuts
+}
+
+/// Where a density slider cuts, in the same units as `quarter` (one beat, in 4/4).
+/// Includes `0` and `len`.
+///
+/// The slider sets two limits, then aims between them. At 10% and below, a clip may be as long
+/// as two bars and is never cut shorter than a quarter note. At 100% the aim is a 16th note and
+/// a clip is at most a quarter. A 32nd or a 64th is never a cut. A hit inside that window pulls
+/// the cut; otherwise the cut stays on the aim. The same inputs always give the same cuts.
+pub fn plan_clip_density(hits: &[i64], quarter: i64, density: f64, len: i64) -> Vec<i64> {
+    let len = len.max(0);
+    if len == 0 {
+        return vec![0];
+    }
+    let (min_cut, max_clip, aim) = clip_density_limits(quarter, density);
+    let mut hits: Vec<i64> = hits.iter().copied().filter(|h| *h > 0 && *h < len).collect();
+    hits.sort_unstable();
+    hits.dedup();
+    let mut cuts = vec![0i64];
+    let mut cursor = 0i64;
+    while cursor < len && cuts.len() < 20_000 {
+        let remain = len.saturating_sub(cursor);
+        if remain <= min_cut {
+            cuts.push(len);
+            break;
+        }
+        let hi = cursor.saturating_add(max_clip.min(remain));
+        let lo = cursor.saturating_add(min_cut);
+        if lo >= len {
+            cuts.push(len);
+            break;
+        }
+        let target = cursor.saturating_add(aim);
+        let target = if target < lo {
+            lo
+        } else if target > hi {
+            hi
+        } else {
+            target
+        };
+        let mut end = hit_in_window(&hits, lo, hi, target).unwrap_or(target).min(len);
+        let after = len.saturating_sub(end);
+        if after > 0 && after < min_cut {
+            let reserved = len.saturating_sub(min_cut);
+            let piece = reserved.saturating_sub(cursor);
+            if reserved > cursor && piece >= min_cut && piece <= max_clip {
+                end = reserved;
+            } else if end.saturating_sub(cursor).saturating_add(after) <= max_clip {
+                end = len;
+            }
+        }
+        if end <= cursor {
+            cuts.push(len);
+            break;
+        }
+        cuts.push(end);
+        cursor = end;
+    }
+    if cuts.last().copied().unwrap_or(0) < len {
+        cuts.push(len);
+    }
+    cuts
+}
+
+/// Shortest cut, longest clip, and the length the slider aims at.
+///
+/// Lengths are whole 16ths. At density 0.10 and below the longest clip is two bars and the
+/// shortest cut is a quarter note. At density 1 the aim is a 16th and the longest clip is a
+/// quarter. Nothing here is a 32nd or a 64th.
+pub fn clip_density_limits(quarter: i64, density: f64) -> (i64, i64, i64) {
+    let quarter = quarter.max(1);
+    let sixteenth = (quarter / 4).max(1);
+    let density = if density.is_finite() { density.clamp(0.0, 1.0) } else { 1.0 };
+    let t = if density <= 0.10 {
+        0.0
+    } else if density >= 1.0 {
+        1.0
+    } else {
+        (density - 0.10) / 0.90
+    };
+    let max_f = (8.0 + (1.0 - 8.0) * t) * quarter as f64;
+    let min_f = (1.0 + (0.25 - 1.0) * t) * quarter as f64;
+    let aim_f = max_f + (min_f - max_f) * t;
+    let max_clip = snap_grid(max_f, sixteenth, false).max(quarter);
+    let min_cut = snap_grid(min_f, sixteenth, true).min(max_clip).max(sixteenth);
+    let aim = {
+        let snapped = snap_grid(aim_f, sixteenth, false);
+        if snapped < min_cut {
+            min_cut
+        } else if snapped > max_clip {
+            max_clip
+        } else {
+            snapped
+        }
+    };
+    (min_cut, max_clip, aim)
+}
+
+/// `up` takes the next grid line at or after `value`. Otherwise the line at or before it.
+fn snap_grid(value: f64, grid: i64, up: bool) -> i64 {
+    let grid = grid.max(1);
+    if !value.is_finite() || value <= 0.0 {
+        return grid;
+    }
+    let steps = value / grid as f64;
+    let steps = if up { steps.ceil() } else { steps.floor() };
+    let steps = if steps.is_finite() { steps as i64 } else { 1 };
+    steps.max(1).saturating_mul(grid)
+}
+
+/// The hit in `lo..=hi` closest to `target`. A tie stays on the earlier hit.
+fn hit_in_window(hits: &[i64], lo: i64, hi: i64, target: i64) -> Option<i64> {
+    hits.iter().copied().filter(|h| *h >= lo && *h <= hi).min_by(|a, b| (a - target).abs().cmp(&(b - target).abs()).then(a.cmp(b)))
 }
 
 /// The hit strictly after `cursor` closest to `target`. A tie stays on the earlier hit.
@@ -606,6 +831,14 @@ mod tests {
         let got: Vec<i64> = map.transients.iter().map(|t| t.sample).collect();
         let expect = [0, beat, beat + beat / 2, beat * 2, beat * 3];
         assert_eq!(got, expect, "step {step}");
+        // A burst halfway between two 16ths is a 32nd. The 16th map folds it onto a 16th.
+        let thirty = (step / 2).max(1);
+        let mut off = vec![0f32; (beat * 2) as usize];
+        burst(&mut off, (thirty * 3) as usize, 7);
+        let fine = map_thirty_seconds(&[&off], sr, bpm).expect("32nds");
+        assert_eq!(fine.transients.iter().map(|t| t.sample).collect::<Vec<_>>(), vec![thirty * 3]);
+        let folded = map_transients(&[&off], sr, bpm).expect("16ths");
+        assert!(folded.transients.iter().all(|t| t.sample != thirty * 3));
         assert!(map_transients(&[&x], sr, 0.0).is_err());
         assert!(map_transients(&[&[]], sr, bpm).is_err());
         let silent = vec![0f32; x.len()];
@@ -618,6 +851,36 @@ mod tests {
         let len = 160; // four quarter notes
         let quarters = plan_cuts(&[], step, 1.0, 4, len);
         assert_eq!(quarters, vec![0, 40, 80, 120, 160]);
+        let bars = plan_slice(&[], 10, 0.0, 320, 1);
+        assert_eq!(bars, vec![0, 320], "one bar is 32 steps, and the clip is exactly one bar");
+        let two_bars = plan_slice(&[], 10, 0.0, 640, 1);
+        assert_eq!(two_bars, vec![0, 320, 640]);
+        let fine = plan_slice(&[10], 10, 1.0, 40, 1);
+        assert_eq!(fine[0], 0);
+        assert_eq!(*fine.last().unwrap(), 40);
+        assert!(fine.windows(2).all(|w| {
+            let gap = w[1] - w[0];
+            gap == 10 || gap == 20
+        }));
+        assert_eq!(fine[1], 10, "the only hit is one 32nd ahead, so the first cut takes it");
+        let quarter = 8i64;
+        let (min_cut, max_clip, aim) = clip_density_limits(quarter, 0.10);
+        assert_eq!((min_cut, max_clip, aim), (quarter, quarter * 8, quarter * 8), "10% allows two bars and nothing shorter than a quarter");
+        let low = plan_clip_density(&[], quarter, 0.10, quarter * 16);
+        assert_eq!(low, vec![0, quarter * 8, quarter * 16], "four bars at 10% is two clips of two bars");
+        let early = plan_clip_density(&[1, quarter], quarter, 0.10, quarter * 16);
+        assert!(early.windows(2).all(|w| w[1] - w[0] >= quarter), "a 32nd hit is not a cut: {early:?}");
+        assert!(early.windows(2).all(|w| w[1] - w[0] <= quarter * 8), "{early:?}");
+        let (fine_min, fine_max, fine_aim) = clip_density_limits(quarter, 1.0);
+        assert_eq!((fine_min, fine_max, fine_aim), (quarter / 4, quarter, quarter / 4), "100% aims at a 16th, never a 32nd");
+        let busy = plan_clip_density(&[1], quarter, 1.0, quarter * 4);
+        assert!(
+            busy.windows(2).all(|w| {
+                let gap = w[1] - w[0];
+                gap >= quarter / 4 && gap <= quarter && gap != 1
+            }),
+            "{busy:?}"
+        );
         // hits on beats 0, 1 and 4, plus one at 2.5 beats (sample 100)
         let hits = [0, 40, 100, 160];
         let mid = plan_cuts(&hits, step, 0.5, 4, len);

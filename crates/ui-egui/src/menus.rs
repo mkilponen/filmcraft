@@ -137,6 +137,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("tool.rateStretch", "Rate Stretch Tool", [], Some("R")),
     uic!("tool.remix", "Remix Tool", [], None),
     uic!("tool.clipShuffler", "Clip Shuffler", [], None),
+    uic!("tool.regionStamp", "Region Stamp", [], None),
+    uic!("tool.randomizeClip", "Randomize Clip", [], None),
     uic!("tool.razor", "Razor Tool", [], Some("C")),
     uic!("tool.slip", "Slip Tool", [], Some("Y")),
     uic!("tool.slide", "Slide Tool", [], Some("U")),

@@ -93,6 +93,98 @@ impl Fft {
     }
 }
 
+/// Peak level of a window of `samples` ending at `at`, in `out.len()` log-spaced bands from
+/// 40 Hz to Nyquist. Each value is 0 at −60 dB and 1 at 0 dB. The bar is the loudest bin in the
+/// band, so one tone stays a peak instead of being averaged across the quiet bins beside it.
+/// A band narrower than one bin, which is the stretch around 50–100 Hz at a 1024-point transform,
+/// takes the level at its center, between the bins on either side.
+/// `out` longer than 64 bands is left unchanged: a preview does not need a finer split than that.
+pub fn band_levels(samples: &[f32], at: usize, rate: u32, out: &mut [f32]) {
+    if out.is_empty() || out.len() > 64 || rate < 2 || samples.is_empty() {
+        return;
+    }
+    const N: usize = 1024;
+    let mut re = vec![0.0f32; N];
+    let mut im = vec![0.0f32; N];
+    let start = at.saturating_sub(N);
+    for i in 0..N {
+        let sample = samples.get(start + i).copied().filter(|sample| sample.is_finite()).unwrap_or(0.0);
+        let window = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos();
+        if let Some(slot) = re.get_mut(i) {
+            *slot = sample * window;
+        }
+    }
+    planned().forward(&mut re, &mut im);
+    let mut mag = [0.0f32; N / 2];
+    for bin in 1..N / 2 {
+        let (Some(real), Some(imag)) = (re.get(bin), im.get(bin)) else { continue };
+        if let Some(slot) = mag.get_mut(bin) {
+            *slot = real.hypot(*imag) / N as f32;
+        }
+    }
+    let edges = band_edges(rate, out.len());
+    for band in 0..out.len() {
+        let (Some(lo), Some(hi)) = (edges.get(band), edges.get(band.saturating_add(1))) else { continue };
+        let mut best = 0.0f32;
+        let mut any = false;
+        for bin in 1..N / 2 {
+            let hz = bin as f32 * rate as f32 / N as f32;
+            if hz >= *lo && hz < *hi {
+                any = true;
+                best = best.max(mag.get(bin).copied().unwrap_or(0.0));
+            }
+        }
+        if !any {
+            let center = (lo * hi).sqrt();
+            best = magnitude_at(&mag, center, rate);
+        }
+        let db = 20.0 * best.max(1e-6).log10();
+        let shown = (db + 60.0) / 60.0;
+        if let Some(level) = out.get_mut(band) {
+            *level = if shown.is_finite() { shown.clamp(0.0, 1.0) } else { 0.0 };
+        }
+    }
+}
+
+/// Magnitude at `hz`, between the bins on either side. `mag[bin]` is the 1024-point bin `bin`.
+fn magnitude_at(mag: &[f32], hz: f32, rate: u32) -> f32 {
+    const N: f32 = 1024.0;
+    let last = mag.len().saturating_sub(1);
+    if rate < 2 || last == 0 || !hz.is_finite() || hz <= 0.0 {
+        return 0.0;
+    }
+    let bin = hz * N / rate as f32;
+    if !bin.is_finite() {
+        return 0.0;
+    }
+    if bin <= 1.0 {
+        return mag.get(1).copied().unwrap_or(0.0);
+    }
+    if bin >= last as f32 {
+        return mag.get(last).copied().unwrap_or(0.0);
+    }
+    let index = bin.floor() as usize;
+    let frac = bin - index as f32;
+    let left = mag.get(index).copied().unwrap_or(0.0);
+    let right = mag.get(index.saturating_add(1)).copied().unwrap_or(left);
+    left + (right - left) * frac
+}
+
+fn planned() -> &'static Fft {
+    use std::sync::OnceLock;
+    static PLAN: OnceLock<Fft> = OnceLock::new();
+    PLAN.get_or_init(|| Fft::new(1024))
+}
+
+fn band_edges(rate: u32, bands: usize) -> Vec<f32> {
+    let nyquist = rate as f32 / 2.0;
+    let lo = 40.0_f32.min(nyquist.max(1.0));
+    let hi = nyquist.max(lo + 1.0);
+    let (log_lo, log_hi) = (lo.ln(), hi.ln());
+    let bands = bands.max(1) as f32;
+    (0..=bands as usize).map(|i| (log_lo + (log_hi - log_lo) * i as f32 / bands).exp()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +292,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn silence_has_no_band_energy() {
+        let mut bands = [1.0f32; 24];
+        band_levels(&[0.0; 2048], 2048, 48_000, &mut bands);
+        assert!(bands.iter().all(|level| *level == 0.0), "{bands:?}");
+    }
+
+    #[test]
+    fn a_tone_lights_the_band_around_its_frequency() {
+        fn peak(freq: f32) -> (usize, f32) {
+            let mut samples = vec![0.0f32; 8192];
+            for (i, sample) in samples.iter_mut().enumerate() {
+                *sample = (std::f32::consts::TAU * freq * i as f32 / 48_000.0).sin();
+            }
+            let mut bands = [0.0f32; 24];
+            band_levels(&samples, samples.len(), 48_000, &mut bands);
+            let mut best = 0usize;
+            for (i, level) in bands.iter().enumerate() {
+                if *level > bands[best] {
+                    best = i;
+                }
+            }
+            (best, bands[best])
+        }
+        let (bass, bass_level) = peak(80.0);
+        let (mid, mid_level) = peak(1_000.0);
+        let (treble, treble_level) = peak(8_000.0);
+        assert!(bass < mid && mid < treble, "bass {bass}, mid {mid}, treble {treble}");
+        assert!(mid_level > 0.25, "a 1 kHz tone should rise off the floor, got {mid_level}");
+        assert!(bass_level > 0.25 && treble_level > 0.25, "{bass_level} {treble_level}");
+    }
+
+    /// At 48 kHz a 1024-point transform steps about 47 Hz, so the log bands between the first two
+    /// bins (around 50–100 Hz) contain no bin. A tone in that stretch still has to light them.
+    #[test]
+    fn bands_between_the_low_fft_bins_still_show_the_tone() {
+        const RATE: u32 = 48_000;
+        let mut samples = vec![0.0f32; 8192];
+        for (i, sample) in samples.iter_mut().enumerate() {
+            *sample = (std::f32::consts::TAU * 70.0 * i as f32 / RATE as f32).sin();
+        }
+        let mut bands = [0.0f32; 24];
+        band_levels(&samples, samples.len(), RATE, &mut bands);
+        let edges = band_edges(RATE, 24);
+        let mut saw_gap = false;
+        for i in 0..bands.len() {
+            let (Some(lo), Some(hi)) = (edges.get(i), edges.get(i + 1)) else { continue };
+            let has_bin = (1..512).any(|bin| {
+                let hz = bin as f32 * RATE as f32 / 1024.0;
+                hz >= *lo && hz < *hi
+            });
+            if !has_bin && *hi < 120.0 {
+                saw_gap = true;
+                assert!(bands[i] > 0.2, "band {i} ({lo:.1}–{hi:.1} Hz) stayed dark: {}", bands[i]);
+            }
+        }
+        assert!(saw_gap, "expected a log band under 120 Hz with no FFT bin");
     }
 }

@@ -120,6 +120,17 @@ fn media_resolution_bounds_depth_and_preserves_the_outer_range() {
 }
 
 #[test]
+fn source_parent_follows_a_subclip_to_the_item_a_cut_keeps() {
+    let (mut p, clip, _) = demo_project();
+    assert_eq!(p.source_parent(clip), clip, "a clip is its own source");
+    let second = TimeRange::new(Tick::ZERO, Tick(TICKS_PER_SECOND));
+    let sub = p.add_item("Sub", Label::Iris, ItemKind::Subclip { parent: clip, range: second, restrict_trims: true }, None);
+    let sub_of_sub = p.add_item("Sub 2", Label::Iris, ItemKind::Subclip { parent: sub, range: second, restrict_trims: true }, None);
+    assert_eq!(p.source_parent(sub_of_sub), clip);
+    assert_eq!(p.source_parent(ItemId(u64::MAX)), ItemId(u64::MAX));
+}
+
+#[test]
 fn placed_auto_points_resolve_once_the_source_size_is_final() {
     let (mut p, clip, seq) = demo_project();
     let src = p.item(clip).and_then(|i| i.as_media()).and_then(|m| m.info.video.clone()).unwrap();

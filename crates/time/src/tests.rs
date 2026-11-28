@@ -457,6 +457,7 @@ fn a_tempo_of_120_lands_on_whole_beats() {
 fn sixteenths_include_the_beat_and_the_eighth() {
     let step = ticks_per_sixteenth(120.0).unwrap();
     assert_eq!(step, ticks_per_beat(120.0).unwrap() / 4);
+    assert_eq!(ticks_per_thirty_second(120.0).unwrap(), step / 2, "a 32nd is half a 16th");
     assert_eq!(snap_sixteenth(Tick::ZERO, 120.0), Some(Tick::ZERO));
     assert_eq!(snap_sixteenth(Tick(step * 2), 120.0), Some(Tick(step * 2)), "an 8th note stays");
     assert_eq!(snap_sixteenth(Tick(step * 4), 120.0), Some(Tick(step * 4)), "a beat stays");

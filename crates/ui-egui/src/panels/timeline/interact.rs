@@ -1,6 +1,8 @@
 use super::clips::paint_hatch;
 use super::layout::{Layout, max_scroll, min_pps, new_track_at};
-use super::menus::{CLIP_MENU, EditPointTarget, edit_point_menu, gap_menu, marker_menu, multicam_menu, pearl_item, ruler_menu, tempo_item};
+use super::menus::{
+    CLIP_MENU, EditPointTarget, edit_point_menu, gap_menu, marker_menu, multicam_menu, ruler_menu, tempo_item, touchdesigner_menu, video_generator_item,
+};
 use super::snap::{land, move_delta, on_video, snap, snap_playhead, snap_transition};
 use super::{
     Align2, ClipId, Color32, CursorIcon, Drag, EdgeKind, FilmcraftApp, Grab, HashMap, Hit, MarkerId, MarqueeAnchor, Pos2, Pressed, Rect, Sense, Sequence,
@@ -308,6 +310,22 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
         }
         return;
     }
+    if tool == Tool::RegionStamp {
+        if let Some(p) = pos
+            && area.contains(p)
+        {
+            paint_region_stamp(app, ui, seq, layout, p);
+        }
+        return;
+    }
+    if tool == Tool::RandomizeClip {
+        if let Some(p) = pos
+            && area.contains(p)
+        {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        return;
+    }
     let roll_ripple = app.session.prefs.trim.selection_tool_roll_ripple;
     // ---- cursor feedback: what a press here would grab (#259)
     if app.tl.drag.is_none()
@@ -398,7 +416,7 @@ fn press_action(app: &mut FilmcraftApp, ctx: &egui::Context, resp: &egui::Respon
             Grab::Volume { .. } if resp.clicked() && !adding => Grab::Other(pressed.grab.hit()),
             g => g,
         };
-        if clip_shuffler_press(app, resp, grab) {
+        if clip_shuffler_press(app, resp, grab) || region_stamp_press(app, resp, t) || randomize_clip_press(app, resp, grab) {
             return false;
         }
         start_drag(app, ctx, resp, seq, layout, grab, p, t, (pressed.v_scroll, pressed.a_scroll));
@@ -419,6 +437,75 @@ fn clip_shuffler_press(app: &mut FilmcraftApp, resp: &egui::Response, grab: Grab
         crate::panels::shuffle::toggle_clip(app, clip);
     }
     true
+}
+
+/// A press while the Region Stamp is the current tool. A middle-button drag still pans. A click
+/// stamps the note; any other press does not start a trim or a move.
+fn region_stamp_press(app: &mut FilmcraftApp, resp: &egui::Response, tick: Tick) -> bool {
+    if app.ui.tool != Tool::RegionStamp || resp.drag_started_by(egui::PointerButton::Middle) {
+        return false;
+    }
+    if resp.clicked() {
+        crate::panels::region_stamp::stamp_at(app, tick);
+    }
+    true
+}
+
+/// A press while Randomize Clip is the current tool. A middle-button drag still pans. A click on
+/// a video clip replaces that clip's source. Any other press does not start a trim or a move.
+fn randomize_clip_press(app: &mut FilmcraftApp, resp: &egui::Response, grab: Grab) -> bool {
+    if app.ui.tool != Tool::RandomizeClip || resp.drag_started_by(egui::PointerButton::Middle) {
+        return false;
+    }
+    if resp.clicked()
+        && let Grab::Other(Hit::Clip { clip, .. }) = grab
+    {
+        crate::panels::randomize_clip::apply(app, clip);
+    }
+    true
+}
+
+/// The note under the pointer, drawn across the video rows. No tempo means there is no grid to stamp.
+fn paint_region_stamp(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layout: &Layout, p: Pos2) {
+    let ctx = ui.ctx().clone();
+    let Some(bpm) = seq.settings.tempo_bpm else {
+        ctx.set_cursor_icon(CursorIcon::NotAllowed);
+        return;
+    };
+    let Some((start, end)) = filmcraft_engine::region_stamp::note_span(layout.tick_at(p.x).0, &app.ui.stamp_note, bpm) else {
+        ctx.set_cursor_icon(CursorIcon::NotAllowed);
+        return;
+    };
+    ctx.set_cursor_icon(CursorIcon::Crosshair);
+    let (y0, y1) = video_band(layout);
+    if y1 <= y0 {
+        return;
+    }
+    let x0 = layout.x_of(Tick(start));
+    let x1 = layout.x_of(Tick(end)).max(x0 + 1.0);
+    let rect = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+    let painter = ui.painter().with_clip_rect(layout.content);
+    painter.rect_filled(rect, 0.0, app.tokens.accent.gamma_multiply(0.28));
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.5, app.tokens.accent), StrokeKind::Inside);
+    let caption = crate::panels::region_stamp::caption(&app.ui.stamp_note);
+    painter.text(pos2((x0 + x1) * 0.5, y0 + 10.0), Align2::CENTER_CENTER, &caption, Tokens::ui(11.0), app.tokens.text);
+    app.auto.add("timeline.regionStampPreview", rect.intersect(layout.content), &app.ui.stamp_note);
+}
+
+fn video_band(layout: &Layout) -> (f32, f32) {
+    let mut top = layout.split_y;
+    let mut any = false;
+    for row in &layout.rows {
+        if row.kind != TrackKind::Video {
+            continue;
+        }
+        let shown = layout.shown(row);
+        if shown.height() > 0.0 {
+            top = top.min(shown.min.y);
+            any = true;
+        }
+    }
+    if any { (top, layout.split_y) } else { (layout.content.min.y, layout.split_y) }
 }
 
 /// What a press does: the drag it starts (or the tool's click action), the playhead jump a
@@ -1435,6 +1522,10 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
                         multicam_menu(app, ui, &picked);
                         continue;
                     }
+                    if cmd == "clip.touchDesigner" {
+                        touchdesigner_menu(app, ui);
+                        continue;
+                    }
                     let label = match cmd {
                         "clip.enable" if all_enabled => tl!("✓ Enable"),
                         "clip.link" if linked => tl!("Unlink"),
@@ -1462,7 +1553,7 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
             }
             ui.separator();
             tempo_item(app, &ctx, ui);
-            pearl_item(app, &ctx, ui);
+            video_generator_item(app, &ctx, ui);
         });
     });
 

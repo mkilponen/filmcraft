@@ -277,16 +277,16 @@ fn sequence_tempo_sets_clears_and_rejects_a_bad_number() {
 }
 
 #[test]
-fn a_pearl_necklace_lays_each_video_as_one_quarter_note() {
+fn a_video_generator_lays_each_video_as_one_quarter_note() {
     let mut s = Session::default();
-    s.execute("file.newSequence", json!({"name": "Pearl", "fps": 24.0})).unwrap();
+    s.execute("file.newSequence", json!({"name": "Generator", "fps": 24.0})).unwrap();
     let matte = s.execute("file.newColorMatte", json!({"name": "Only", "seconds": 5.0})).unwrap()["item"].as_u64().unwrap();
     let history = s.history.undo.len();
-    assert!(s.execute("timeline.pearlNecklace", json!({"items": [matte]})).is_err(), "no tempo yet");
-    assert!(s.execute("timeline.pearlNecklace", json!({})).is_err());
-    assert!(s.execute("timeline.pearlNecklace", json!({"paths": ["song.wav"]})).is_err(), "not a video");
-    assert!(s.execute("timeline.pearlNecklace", json!({"items": vec![matte; 501]})).is_err(), "too many");
-    assert_eq!(s.history.undo.len(), history, "a refused necklace changes nothing");
+    assert!(s.execute("timeline.videoGenerator", json!({"items": [matte]})).is_err(), "no tempo yet");
+    assert!(s.execute("timeline.videoGenerator", json!({})).is_err());
+    assert!(s.execute("timeline.videoGenerator", json!({"paths": ["song.wav"]})).is_err(), "not a video");
+    assert!(s.execute("timeline.videoGenerator", json!({"items": vec![matte; 501]})).is_err(), "too many");
+    assert_eq!(s.history.undo.len(), history, "a refused Video generator changes nothing");
 
     s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
     let mut items = vec![matte];
@@ -297,67 +297,168 @@ fn a_pearl_necklace_lays_each_video_as_one_quarter_note() {
     let frame = s.sequence_rate().frame_duration().0;
     // past the middle of the beat, so the row starts on the next quarter note
     s.execute("playhead.set", json!({"time": beat / 2 + frame + 1})).unwrap();
-    let laid = s.execute("timeline.pearlNecklace", json!({"items": items})).unwrap();
+    let laid = s.execute("timeline.videoGenerator", json!({"items": items})).unwrap();
     assert_eq!(laid["beat"], json!(beat));
     assert_eq!(laid["start"], json!(beat), "the row starts on the next quarter note");
     let q = s.active_sequence().unwrap();
     let row: Vec<_> = q.video_tracks[0].items.iter().map(|i| (i.start.0, i.duration.0)).collect();
     assert_eq!(row, vec![(beat, beat), (beat * 2, beat), (beat * 3, beat)]);
-    assert!(q.audio_tracks.iter().all(|t| t.items.is_empty()), "the necklace is picture only");
+    assert!(q.audio_tracks.iter().all(|t| t.items.is_empty()), "the row is picture only");
     assert_eq!(laid["transitions"], json!(0));
-    assert_eq!(s.undo().as_deref(), Some("Pearl Necklace"));
+    assert_eq!(s.undo().as_deref(), Some("Video generator"));
     assert!(s.active_sequence().unwrap().video_tracks[0].items.is_empty());
 }
 
 #[test]
-fn a_pearl_necklace_can_put_a_transition_between_each_clip() {
+fn a_video_generator_can_put_a_transition_between_each_clip() {
     let mut s = Session::default();
-    s.execute("file.newSequence", json!({"name": "Pearl", "fps": 24.0})).unwrap();
+    s.execute("file.newSequence", json!({"name": "Generator", "fps": 24.0})).unwrap();
     s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
     let mut items = Vec::new();
     for name in ["A", "B", "C"] {
         items.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
     }
     let history = s.history.undo.len();
-    assert!(s.execute("timeline.pearlNecklace", json!({"items": items, "transition": "not_a_transition"})).is_err());
-    assert!(s.execute("timeline.pearlNecklace", json!({"items": items, "transition": "cross_dissolve", "transitionNote": "whole"})).is_err());
+    assert!(s.execute("timeline.videoGenerator", json!({"items": items, "transition": "not_a_transition"})).is_err());
+    assert!(s.execute("timeline.videoGenerator", json!({"items": items, "transition": "cross_dissolve", "transitionNote": "whole"})).is_err());
     assert_eq!(s.history.undo.len(), history, "a refused transition lays nothing");
 
-    let laid = s.execute("timeline.pearlNecklace", json!({"items": items, "transition": "cross_dissolve", "transitionNote": "eighth"})).unwrap();
+    let laid = s.execute("timeline.videoGenerator", json!({"items": items, "transition": "cross_dissolve", "transitionNote": "eighth"})).unwrap();
     assert_eq!(laid["transitions"], json!(2));
     let rate = s.sequence_rate();
     let transitions = &s.active_sequence().unwrap().video_tracks[0].transitions;
     assert_eq!(transitions.len(), 2);
     assert!(transitions.iter().all(|t| t.effect.effect == "cross_dissolve"));
     assert!(transitions.iter().all(|t| t.duration == rate.tick_of(6)), "an eighth note is half of the 12-frame beat");
-    assert_eq!(s.undo().as_deref(), Some("Pearl Necklace"));
+    assert_eq!(s.undo().as_deref(), Some("Video generator"));
     assert!(s.active_sequence().unwrap().video_tracks[0].items.is_empty());
     assert!(s.active_sequence().unwrap().video_tracks[0].transitions.is_empty());
 
     // shorter than a beat, so the next clip starts a beat later and there is no cut to join
     let short: Vec<u64> =
         (0..2).map(|i| s.execute("file.newColorMatte", json!({"name": format!("s{i}"), "seconds": 0.05})).unwrap()["item"].as_u64().unwrap()).collect();
-    let laid = s.execute("timeline.pearlNecklace", json!({"items": short, "transition": "Dip to Black"})).unwrap();
+    let laid = s.execute("timeline.videoGenerator", json!({"items": short, "transition": "Dip to Black"})).unwrap();
     assert_eq!(laid["transitions"], json!(0));
     assert!(s.active_sequence().unwrap().video_tracks[0].transitions.is_empty());
+
+    // A quarter-note dissolve cannot fit pieces of a 32nd or a 16th. Each cut keeps the longest
+    // note that does, and the row is still laid.
+    let sliced = s
+        .execute(
+            "timeline.videoGenerator",
+            json!({"items": items, "slice": true, "sliceIntensity": 1.0, "seed": 3, "transition": "cross_dissolve", "transitionNote": "quarter"}),
+        )
+        .unwrap();
+    let step = filmcraft_time::ticks_per_thirty_second(120.0).unwrap();
+    let frame = s.sequence_rate().frame_duration().0;
+    let q = s.active_sequence().unwrap();
+    let transitions = &q.video_tracks[0].transitions;
+    assert!(sliced["transitions"].as_u64().unwrap_or(0) > 0, "the short cuts still get a note that fits");
+    assert_eq!(transitions.len() as u64, sliced["transitions"].as_u64().unwrap_or(0));
+    for tr in transitions {
+        let steps = tr.duration.0 / step;
+        assert!(matches!(steps, 1 | 2 | 4 | 8) && tr.duration.0 == step * steps, "a note on the 32nd grid, got {}", tr.duration.0);
+        assert!(tr.duration.0 >= frame);
+        assert_ne!(steps, 8, "a quarter note is longer than these sliced pieces");
+        let side = |id: Option<filmcraft_project::ClipId>| {
+            id.and_then(|id| q.video_tracks[0].items.iter().find(|it| it.id == id).map(|it| it.duration.0)).unwrap_or(0)
+        };
+        let room = side(tr.from).min(side(tr.to)).saturating_mul(2);
+        assert!(tr.duration.0 <= room);
+        let longer = steps.saturating_mul(2).min(8);
+        if longer > steps {
+            assert!(step * longer > room, "a longer note would still have fitted");
+        }
+    }
 }
 
 #[test]
-fn a_pearl_necklace_can_cut_the_videos_to_hits_in_an_audio_file() {
+fn a_randomized_transition_is_a_coin_toss_for_each_clip() {
     let mut s = Session::default();
-    s.execute("file.newSequence", json!({"name": "Pearl", "fps": 24.0, "sampleRate": 48_000})).unwrap();
+    s.execute("file.newSequence", json!({"name": "Generator", "fps": 24.0})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let items: Vec<u64> = ["A", "B", "C", "D"]
+        .into_iter()
+        .map(|name| s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap())
+        .collect();
+    let history = s.history.undo.len();
+    assert!(
+        s.execute("timeline.videoGenerator", json!({"items": items, "transition": "cross_dissolve", "transitionRandom": true, "transitionLikelihood": 2.0}))
+            .unwrap_err()
+            .to_string()
+            .contains("likelihood")
+    );
+    assert_eq!(s.history.undo.len(), history, "a refused likelihood lays nothing");
+
+    let none = s
+        .execute(
+            "timeline.videoGenerator",
+            json!({"items": items, "transition": "cross_dissolve", "transitionNote": "eighth", "transitionRandom": true, "transitionLikelihood": 0.0, "seed": 10}),
+        )
+        .unwrap();
+    assert_eq!(none["transitions"], json!(0));
+    assert_eq!(none["transitionRandom"], json!(true));
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].items.len(), 4, "the clips are still laid");
+    assert!(s.active_sequence().unwrap().video_tracks[0].transitions.is_empty());
+    assert_eq!(s.undo().as_deref(), Some("Video generator"));
+
+    // The slider only applies while randomized transition is on.
+    let all = s
+        .execute(
+            "timeline.videoGenerator",
+            json!({"items": items, "transition": "cross_dissolve", "transitionNote": "eighth", "transitionRandom": false, "transitionLikelihood": 0.0}),
+        )
+        .unwrap();
+    assert_eq!(all["transitions"], json!(3));
+    assert_eq!(all["transitionRandom"], json!(false));
+    s.undo().unwrap();
+
+    let wants: Vec<bool> = (0..4).map(|i| crate::video_generator::clip_wants_transition(10, i, 0.5)).collect();
+    assert_eq!(wants, vec![false, true, false, false], "seed 10 is a mixed coin toss");
+    let laid = s
+        .execute(
+            "timeline.videoGenerator",
+            json!({"items": items, "transition": "cross_dissolve", "transitionNote": "eighth", "transitionRandom": true, "transitionLikelihood": 0.5, "seed": 10}),
+        )
+        .unwrap();
+    assert_eq!(laid["transitionLikelihood"], json!(0.5));
+    let ids: Vec<u64> = laid["clips"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
+    assert_eq!(ids.len(), 4);
+    let eighth = s.sequence_rate().tick_of(6);
+    let transitions = &s.active_sequence().unwrap().video_tracks[0].transitions;
+    assert_eq!(transitions.len(), 2, "the winning clip keeps both sides, and the two losers share a hard cut");
+    let joined = |left: u64, right: u64| transitions.iter().any(|t| t.from.map(|id| id.0) == Some(left) && t.to.map(|id| id.0) == Some(right));
+    assert!(joined(ids[0], ids[1]), "the winner's way in");
+    assert!(joined(ids[1], ids[2]), "the winner's way out");
+    assert!(!joined(ids[2], ids[3]), "two clips that lost the toss stay a hard cut");
+    assert!(transitions.iter().all(|t| t.duration == eighth && t.effect.effect == "cross_dissolve"));
+    s.undo().unwrap();
+
+    let full = s
+        .execute(
+            "timeline.videoGenerator",
+            json!({"items": items, "transition": "cross_dissolve", "transitionNote": "eighth", "transitionRandom": true, "transitionLikelihood": 1.0, "seed": 10}),
+        )
+        .unwrap();
+    assert_eq!(full["transitions"], json!(3), "100% still joins every clip into and out");
+}
+
+#[test]
+fn a_video_generator_can_cut_the_videos_to_hits_in_an_audio_file() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Generator", "fps": 24.0, "sampleRate": 48_000})).unwrap();
     s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
     let mut items = Vec::new();
     for name in ["A", "B", "C"] {
         items.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
     }
     let history = s.history.undo.len();
-    assert!(s.execute("timeline.pearlNecklace", json!({"items": items, "sync": true})).is_err(), "sync needs an audio file");
-    assert!(s.execute("timeline.pearlNecklace", json!({"items": items, "audio": "song.mp4", "sync": true})).is_err(), "not an audio file");
-    assert!(s.execute("timeline.pearlNecklace", json!({"items": items, "audio": "missing.wav", "sync": true, "density": 2.0})).is_err());
+    assert!(s.execute("timeline.videoGenerator", json!({"items": items, "sync": true})).is_err(), "sync needs an audio file");
+    assert!(s.execute("timeline.videoGenerator", json!({"items": items, "audio": "song.mp4", "sync": true})).is_err(), "not an audio file");
+    assert!(s.execute("timeline.videoGenerator", json!({"items": items, "audio": "missing.wav", "sync": true, "density": 2.0})).is_err());
     assert_eq!(s.history.undo.len(), history);
 
-    let dir = crate::media_test_util::tmp_dir("pearl-rhythm");
+    let dir = crate::media_test_util::tmp_dir("video-generator-rhythm");
     let sr = 48_000usize;
     let step = (sr as f64 * 60.0 / 120.0 / 4.0).round() as usize;
     let beat_n = step * 4;
@@ -373,7 +474,8 @@ fn a_pearl_necklace_can_cut_the_videos_to_hits_in_an_audio_file() {
     let path = dir.join("hits.wav");
     std::fs::write(&path, crate::voiceover::write_wav_f32(&song, 48_000)).unwrap();
     let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
-    let laid = s.execute("timeline.pearlNecklace", json!({"items": items, "audio": &path, "sync": true, "density": 1.0, "transitionNote": "quarter"})).unwrap();
+    let laid =
+        s.execute("timeline.videoGenerator", json!({"items": items, "audio": &path, "sync": true, "density": 1.0, "transitionNote": "quarter"})).unwrap();
     assert_eq!(laid["sync"], json!(true));
     assert_eq!(laid["density"], json!(1.0));
     let q = s.active_sequence().unwrap();
@@ -386,10 +488,10 @@ fn a_pearl_necklace_can_cut_the_videos_to_hits_in_an_audio_file() {
     let audio = &q.audio_tracks[0].items;
     assert_eq!(audio.len(), 1);
     assert_eq!((audio[0].start.0, audio[0].duration.0), (0, beat * 4));
-    assert_eq!(s.undo().as_deref(), Some("Pearl Necklace"));
+    assert_eq!(s.undo().as_deref(), Some("Video generator"));
     assert!(s.active_sequence().unwrap().video_tracks[0].items.is_empty());
 
-    let mid = s.execute("timeline.pearlNecklace", json!({"items": items, "audio": &path, "sync": true, "density": 0.5, "transitionNote": "quarter"})).unwrap();
+    let mid = s.execute("timeline.videoGenerator", json!({"items": items, "audio": &path, "sync": true, "density": 0.5, "transitionNote": "quarter"})).unwrap();
     assert_eq!(mid["clips"].as_array().unwrap().len(), 2, "mid density holds two quarter notes when the hits are on the beats");
     let q = s.active_sequence().unwrap();
     let row: Vec<_> = q.video_tracks[0].items.iter().map(|i| (i.item.0, i.duration.0)).collect();
@@ -398,19 +500,19 @@ fn a_pearl_necklace_can_cut_the_videos_to_hits_in_an_audio_file() {
 }
 
 #[test]
-fn a_pearl_necklace_cuts_loud_sections_faster_than_quiet_ones() {
+fn a_video_generator_cuts_loud_sections_faster_than_quiet_ones() {
     let mut s = Session::default();
-    s.execute("file.newSequence", json!({"name": "Pearl", "fps": 24.0, "sampleRate": 48_000})).unwrap();
+    s.execute("file.newSequence", json!({"name": "Generator", "fps": 24.0, "sampleRate": 48_000})).unwrap();
     s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
     let mut items = Vec::new();
     for name in ["A", "B", "C"] {
         items.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
     }
     let history = s.history.undo.len();
-    assert!(s.execute("timeline.pearlNecklace", json!({"items": items, "audio": "missing.wav", "sync": true, "energy": 1.5})).is_err());
+    assert!(s.execute("timeline.videoGenerator", json!({"items": items, "audio": "missing.wav", "sync": true, "energy": 1.5})).is_err());
     assert_eq!(s.history.undo.len(), history, "a bad track energy lays nothing");
 
-    let dir = crate::media_test_util::tmp_dir("pearl-energy");
+    let dir = crate::media_test_util::tmp_dir("video-generator-energy");
     let sr = 48_000usize;
     let beat_n = (sr as f64 * 60.0 / 120.0).round() as usize;
     let mut song = vec![0f32; beat_n * 8];
@@ -425,7 +527,7 @@ fn a_pearl_necklace_cuts_loud_sections_faster_than_quiet_ones() {
     let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
 
     let strict = s
-        .execute("timeline.pearlNecklace", json!({"items": items, "audio": &path, "sync": true, "density": 1.0, "energy": 1.0, "transitionNote": "quarter"}))
+        .execute("timeline.videoGenerator", json!({"items": items, "audio": &path, "sync": true, "density": 1.0, "energy": 1.0, "transitionNote": "quarter"}))
         .unwrap();
     assert_eq!(strict["energy"], json!(1.0));
     let q = s.active_sequence().unwrap();
@@ -434,12 +536,48 @@ fn a_pearl_necklace_cuts_loud_sections_faster_than_quiet_ones() {
     s.undo().unwrap();
 
     let mixed = s
-        .execute("timeline.pearlNecklace", json!({"items": items, "audio": &path, "sync": true, "density": 0.5, "energy": 1.0, "transitionNote": "quarter"}))
+        .execute("timeline.videoGenerator", json!({"items": items, "audio": &path, "sync": true, "density": 0.5, "energy": 1.0, "transitionNote": "quarter"}))
         .unwrap();
     assert_eq!(mixed["energy"], json!(1.0));
     let q = s.active_sequence().unwrap();
     let row: Vec<_> = q.video_tracks[0].items.iter().map(|i| i.duration.0).collect();
     assert_eq!(row, vec![beat * 4, beat, beat, beat, beat], "the quiet half is one clip and the loud half is a quarter note each");
+}
+
+#[test]
+fn a_video_generator_cuts_where_the_region_marks_say() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Generator", "fps": 24.0, "sampleRate": 48_000})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let mut items = Vec::new();
+    for name in ["A", "B", "C"] {
+        items.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    let history = s.history.undo.len();
+    let missing = s.execute("timeline.videoGenerator", json!({"items": items, "regionCuts": [1]})).unwrap_err();
+    assert!(missing.to_string().contains("audio"), "{missing}");
+    let bad = s.execute("timeline.videoGenerator", json!({"items": items, "audio": "song.wav", "regionCuts": "no"})).unwrap_err();
+    assert!(bad.to_string().contains("tick"), "{bad}");
+    let negative = s.execute("timeline.videoGenerator", json!({"items": items, "regionCuts": [-5]})).unwrap_err();
+    assert!(negative.to_string().contains("tick"), "{negative}");
+    assert_eq!(s.history.undo.len(), history, "a refused region cut lays nothing");
+
+    let dir = crate::media_test_util::tmp_dir("video-generator-regions");
+    let beat_n = (48_000_f64 * 60.0 / 120.0).round() as usize;
+    let path = dir.join("song.wav");
+    std::fs::write(&path, crate::voiceover::write_wav_f32(&vec![0.0f32; beat_n * 4], 48_000)).unwrap();
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let laid = s.execute("timeline.videoGenerator", json!({"items": items, "audio": &path, "regionCuts": [beat, beat * 3]})).unwrap();
+    assert_eq!(laid["regionCuts"], json!(true));
+    let q = s.active_sequence().unwrap();
+    let row: Vec<_> = q.video_tracks[0].items.iter().map(|i| (i.item.0, i.start.0, i.duration.0)).collect();
+    assert_eq!(row, vec![(items[0], 0, beat), (items[1], beat, beat * 2), (items[2], beat * 3, beat)]);
+    let audio = &q.audio_tracks[0].items;
+    assert_eq!((audio[0].start.0, audio[0].duration.0), (0, beat * 4));
+    assert_eq!(s.undo().as_deref(), Some("Video generator"));
+
+    let one = s.execute("timeline.videoGenerator", json!({"items": items, "audio": &path, "regionCuts": [1]})).unwrap();
+    assert_eq!(one["clips"].as_array().unwrap().len(), 1, "a mark inside the first frame is not a cut");
 }
 
 #[test]
@@ -476,8 +614,18 @@ fn shuffling_clips_keeps_the_cuts_and_deals_the_shots() {
     let audio_clip = s.execute("timeline.place", json!({"item": audio, "frame": 0, "video": false, "audio": true})).unwrap()["clips"][0].as_u64().unwrap();
     assert!(s.execute("timeline.shuffleClips", json!({"clips": [clips[0], audio_clip]})).unwrap_err().to_string().contains("video"));
     assert_eq!(s.history.undo.len(), history + 2, "a refused shuffle adds no undo step");
-    let seed = (1..40).find(|seed| crate::shuffle::order(3, *seed) != vec![0, 1, 2]).unwrap();
-    let deal = crate::shuffle::order(3, seed);
+    for seed in [0, 1, 7] {
+        s.execute("timeline.shuffleClips", json!({"clips": [clips[0], clips[1]], "seed": seed})).unwrap();
+        let pair: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.item.0, it.source_in.0)).collect();
+        assert_eq!(pair[0], (before[1].2, before[1].3), "the first cut plays the second shot");
+        assert_eq!(pair[1], (before[0].2, before[0].3), "the second cut plays the first shot");
+        assert_eq!(pair[2], (before[2].2, before[2].3), "the clip left out stays");
+        assert_eq!(s.undo().as_deref(), Some("Shuffle Clips"));
+    }
+    let seed = 0;
+    let parents = [items[0], items[1], items[2]];
+    let deal = crate::shuffle::order(&parents, &[(0, 1), (1, 2)], &[vec![], vec![], vec![]], seed).unwrap();
+    assert!(deal.iter().enumerate().all(|(i, src)| *src != i), "every shot leaves its cut");
     let laid = s.execute("timeline.shuffleClips", json!({"clips": clips, "seed": seed})).unwrap();
     assert_eq!(laid["changed"], json!(true));
     let after: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.start.0, it.duration.0, it.item.0, it.source_in.0)).collect();
@@ -490,6 +638,447 @@ fn shuffling_clips_keeps_the_cuts_and_deals_the_shots() {
     assert_eq!(s.undo().as_deref(), Some("Shuffle Clips"));
     let restored: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| it.item.0).collect();
     assert_eq!(restored, vec![items[0], items[1], items[2]]);
+}
+
+#[test]
+fn shuffling_slices_keeps_one_source_from_sitting_beside_itself() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Slices", "fps": 24.0})).unwrap();
+    let mut items = Vec::new();
+    for name in ["A", "B", "C"] {
+        items.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    s.execute("timeline.place", json!({"item": items[0], "frame": 0, "duration": {"frame": 72}, "video": true, "audio": false})).unwrap();
+    s.execute("timeline.razor", json!({"frame": 24})).unwrap();
+    s.execute("timeline.razor", json!({"frame": 48})).unwrap();
+    s.execute("timeline.place", json!({"item": items[1], "frame": 72, "duration": {"frame": 24}, "video": true, "audio": false})).unwrap();
+    s.execute("timeline.place", json!({"item": items[2], "frame": 96, "duration": {"frame": 24}, "video": true, "audio": false})).unwrap();
+    let before: Vec<_> =
+        s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.id.0, it.start.0, it.duration.0, it.item.0, it.source_in.0)).collect();
+    assert_eq!(before.iter().filter(|row| row.3 == items[0]).count(), 3, "A is three pieces");
+    let pieces: Vec<u64> = before.iter().filter(|row| row.3 == items[0]).map(|row| row.0).collect();
+    let history = s.history.undo.len();
+    assert!(s.execute("timeline.shuffleClips", json!({"clips": pieces, "seed": 1})).unwrap_err().to_string().contains("same video"));
+    assert_eq!(s.history.undo.len(), history, "an impossible shuffle adds no undo step");
+
+    let clips: Vec<u64> = before.iter().map(|row| row.0).collect();
+    s.execute("timeline.shuffleClips", json!({"clips": clips, "seed": 1})).unwrap();
+    let after: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.start.0, it.duration.0, it.item.0, it.source_in.0)).collect();
+    assert_eq!(after.len(), before.len());
+    for (i, row) in after.iter().enumerate() {
+        assert_eq!((row.0, row.1), (before[i].1, before[i].2), "the cut stays put");
+        assert_ne!((row.2, row.3), (before[i].3, before[i].4), "the shot leaves its cut");
+    }
+    assert!(after.windows(2).all(|w| w[0].2 != w[1].2), "pieces of one source are not neighbours");
+    let mut shots: Vec<_> = after.iter().map(|row| (row.2, row.3)).collect();
+    let mut was: Vec<_> = before.iter().map(|row| (row.3, row.4)).collect();
+    shots.sort();
+    was.sort();
+    assert_eq!(shots, was);
+    assert_eq!(s.undo().as_deref(), Some("Shuffle Clips"));
+}
+
+#[test]
+fn a_video_generator_can_slice_the_row_and_shuffle_it() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Slice", "fps": 24.0})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let mut items = Vec::new();
+    for name in ["A", "B", "C"] {
+        items.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    let history = s.history.undo.len();
+    let bad = s.execute("timeline.videoGenerator", json!({"items": [items[0]], "slice": true, "sliceIntensity": 1.5, "seed": 1})).unwrap_err();
+    assert!(bad.to_string().contains("0 to 1"), "{bad}");
+    assert_eq!(s.history.undo.len(), history, "a bad intensity lays nothing");
+    let alone = s.execute("timeline.videoGenerator", json!({"items": [items[0]], "slice": true, "sliceIntensity": 1.0, "seed": 1})).unwrap_err();
+    assert!(alone.to_string().contains("same video"), "{alone}");
+    assert!(s.active_sequence().unwrap().video_tracks[0].items.is_empty(), "Video generator rolls back when the pieces cannot be separated");
+
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let step = filmcraft_time::ticks_per_thirty_second(120.0).unwrap();
+    let laid = s.execute("timeline.videoGenerator", json!({"items": items, "slice": true, "sliceIntensity": 0.0, "seed": 1})).unwrap();
+    assert_eq!(laid["sliceIntensity"], json!(0.0));
+    let quiet: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.duration.0, it.item.0)).collect();
+    assert_eq!(quiet.len(), 3, "three beats are shorter than a bar, so the row is only shuffled");
+    assert!(quiet.iter().all(|row| row.0 == beat));
+    assert_ne!(quiet.iter().map(|row| row.1).collect::<Vec<_>>(), items);
+    assert_eq!(s.undo().as_deref(), Some("Video generator"));
+
+    s.execute("timeline.videoGenerator", json!({"items": items, "slice": true, "sliceIntensity": 1.0, "seed": 3})).unwrap();
+    let fine: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.duration.0, it.item.0)).collect();
+    assert!(fine.len() > 3, "each beat is cut into 32nds and 16ths");
+    assert_eq!(fine.iter().map(|row| row.0).sum::<i64>(), beat * 3);
+    assert!(fine.iter().all(|row| row.0 == step || row.0 == step * 2), "{fine:?}");
+    assert!(fine.windows(2).all(|w| w[0].1 != w[1].1), "pieces of one source are not neighbours: {fine:?}");
+}
+
+#[test]
+fn a_region_stamp_cuts_one_note_and_leaves_the_audio() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Stamp", "fps": 24.0, "sampleRate": 48_000})).unwrap();
+    let history = s.history.undo.len();
+    let no_tempo = s.execute("timeline.regionStamp", json!({"time": 0, "note": "quarter"})).unwrap_err();
+    assert!(no_tempo.to_string().contains("tempo"), "{no_tempo}");
+    assert_eq!(s.history.undo.len(), history);
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let bad_note = s.execute("timeline.regionStamp", json!({"time": 0, "note": "whole"})).unwrap_err();
+    assert!(bad_note.to_string().contains("note"), "{bad_note}");
+    let empty = s.execute("timeline.regionStamp", json!({"time": 0, "note": "quarter", "seed": 1})).unwrap_err();
+    assert!(empty.to_string().contains("nothing to cut"), "{empty}");
+    assert_eq!(s.history.undo.len(), history + 1, "a refused stamp adds no undo step");
+
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let step = filmcraft_time::ticks_per_thirty_second(120.0).unwrap();
+    let mut items = Vec::new();
+    for name in ["A", "B", "C", "D"] {
+        items.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    for (i, item) in items.iter().take(3).enumerate() {
+        s.execute("timeline.place", json!({"item": item, "time": beat * i as i64, "duration": beat, "video": true, "audio": false})).unwrap();
+    }
+    let outside = s.execute("timeline.place", json!({"item": items[3], "time": beat * 4, "duration": beat, "video": true, "audio": false})).unwrap()["clips"]
+        [0]
+    .as_u64()
+    .unwrap();
+    let dir = crate::media_test_util::tmp_dir("region-stamp");
+    let path = dir.join("bed.wav");
+    std::fs::write(&path, crate::voiceover::write_wav_f32(&vec![0f32; 96_000], 48_000)).unwrap();
+    let audio = s.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+    s.execute("timeline.place", json!({"item": audio, "time": 0, "duration": beat * 4, "video": false, "audio": true})).unwrap();
+    let song = s.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+
+    let stamped = s.execute("timeline.regionStamp", json!({"time": beat / 2, "note": "bar", "seed": 4})).unwrap();
+    assert_eq!(stamped["note"], json!("bar"));
+    assert_eq!((stamped["start"].as_i64(), stamped["end"].as_i64()), (Some(0), Some(beat * 4)));
+    assert_eq!(stamped["shuffled"], json!(true));
+    let q = s.active_sequence().unwrap();
+    let audio_now = &q.audio_tracks[0].items[0];
+    assert_eq!((audio_now.start, audio_now.duration, audio_now.item.0), (song.start, song.duration, song.item.0));
+    assert_eq!(q.audio_tracks[0].items.len(), 1);
+    let kept = q.video_tracks[0].items.iter().find(|it| it.id.0 == outside).unwrap();
+    assert_eq!((kept.start.0, kept.duration.0, kept.item.0), (beat * 4, beat, items[3]));
+    let row: Vec<_> = q.video_tracks[0].items.iter().filter(|it| it.start.0 < beat * 4).map(|it| (it.start.0, it.duration.0, it.item.0)).collect();
+    assert!(row.len() > 3, "the bar is cut down to 16ths: {row:?}");
+    assert_eq!(row.iter().map(|it| it.1).sum::<i64>(), beat * 3);
+    assert!(row.iter().all(|it| it.1 == step * 2), "full density cuts 16ths, not 32nds: {row:?}");
+    assert!(row.windows(2).all(|w| w[0].0 + w[0].1 != w[1].0 || w[0].2 != w[1].2), "pieces of one source are not neighbours: {row:?}");
+    assert_eq!(s.undo().as_deref(), Some("Region stamp"));
+    let restored = s.active_sequence().unwrap();
+    assert_eq!(restored.video_tracks[0].items.len(), 4);
+    assert_eq!(restored.audio_tracks[0].items.len(), 1);
+}
+
+#[test]
+fn a_region_stamp_on_one_video_keeps_the_cuts_when_they_cannot_be_shuffled() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "One", "fps": 24.0})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let step = filmcraft_time::ticks_per_thirty_second(120.0).unwrap();
+    let item = s.execute("file.newColorMatte", json!({"name": "A", "seconds": 5.0})).unwrap()["item"].as_u64().unwrap();
+    s.execute("timeline.place", json!({"item": item, "time": 0, "duration": beat * 3, "video": true, "audio": false})).unwrap();
+    let stamped = s.execute("timeline.regionStamp", json!({"time": beat, "note": "quarter", "seed": 1})).unwrap();
+    assert_eq!(stamped["shuffled"], json!(false), "one source cannot be separated, so the cuts stay in order");
+    let row: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.start.0, it.duration.0, it.item.0, it.source_in.0)).collect();
+    assert_eq!(row.first().map(|it| (it.0, it.1)), Some((0, beat)));
+    assert_eq!(row.last().map(|it| (it.0, it.1)), Some((beat * 2, beat)));
+    let middle: Vec<_> = row.iter().filter(|it| it.0 >= beat && it.0 < beat * 2).copied().collect();
+    assert!(middle.len() > 1, "{row:?}");
+    assert_eq!(middle.iter().map(|it| it.1).sum::<i64>(), beat);
+    assert!(middle.iter().all(|it| it.2 == item && it.1 == step * 2), "a quarter at full density is 16ths: {middle:?}");
+    assert!(middle.windows(2).all(|w| w[0].3 < w[1].3), "the pieces stay in source order: {middle:?}");
+    assert_eq!(s.undo().as_deref(), Some("Region stamp"));
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].items.len(), 1);
+}
+
+#[test]
+fn a_low_density_stamp_holds_two_bars_and_never_cuts_a_quarter() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Low", "fps": 24.0})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let item = s.execute("file.newColorMatte", json!({"name": "A", "seconds": 30.0})).unwrap()["item"].as_u64().unwrap();
+    s.execute("timeline.place", json!({"item": item, "time": 0, "duration": beat * 16, "video": true, "audio": false})).unwrap();
+    let history = s.history.undo.len();
+    let bad = s.execute("timeline.regionStamp", json!({"time": 0, "note": "bar4", "density": 1.5})).unwrap_err();
+    assert!(bad.to_string().contains("density"), "{bad}");
+    assert!(s.execute("timeline.regionStamp", json!({"time": 0, "note": "thirtySecond"})).unwrap_err().to_string().contains("note"));
+    assert_eq!(s.history.undo.len(), history, "a refused stamp adds no undo step");
+
+    let stamped = s.execute("timeline.regionStamp", json!({"time": 0, "note": "bar4", "density": 0.10, "seed": 1})).unwrap();
+    assert_eq!(stamped["note"], json!("bar4"));
+    assert_eq!(stamped["density"], json!(0.10));
+    assert_eq!((stamped["start"].as_i64(), stamped["end"].as_i64()), (Some(0), Some(beat * 16)));
+    let row: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.start.0, it.duration.0)).collect();
+    assert_eq!(row, vec![(0, beat * 8), (beat * 8, beat * 8)], "four bars at 10% is two clips of two bars: {row:?}");
+    assert!(row.iter().all(|it| it.1 >= beat && it.1 <= beat * 8));
+    assert_eq!(s.undo().as_deref(), Some("Region stamp"));
+}
+
+#[test]
+fn an_alternate_stamp_cuts_the_selected_note_and_replaces_every_odd_piece() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Alternate", "fps": 24.0})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C"] {
+        ids.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    s.edit("paths", |p, _| {
+        for id in &ids {
+            let Some(item) = p.item_mut(filmcraft_project::ItemId(*id)) else { continue };
+            let name = item.name.clone();
+            let Some(media) = item.as_media_mut() else { continue };
+            media.media = filmcraft_project::MediaRef::File { path: format!("/imports/shot/{name}.mp4") };
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("timeline.place", json!({"item": ids[0], "time": 0, "duration": beat * 4, "video": true, "audio": false})).unwrap();
+    s.execute("timeline.place", json!({"item": ids[1], "time": beat * 4, "duration": beat, "video": true, "audio": false})).unwrap();
+    s.execute("timeline.place", json!({"item": ids[2], "time": beat * 5, "duration": beat, "video": true, "audio": false})).unwrap();
+    let history = s.history.undo.len();
+    let bad = s.execute("timeline.regionStamp", json!({"time": 0, "note": "bar", "alternate": true, "alternateNote": "thirtySecond"})).unwrap_err();
+    assert!(bad.to_string().contains("alternateNote"), "{bad}");
+    assert_eq!(s.history.undo.len(), history, "a refused note lays nothing");
+
+    let stamped = s.execute("timeline.regionStamp", json!({"time": 0, "note": "bar", "alternate": true, "alternateNote": "quarter", "seed": 3})).unwrap();
+    assert_eq!(stamped["alternate"], json!(true));
+    assert_eq!(stamped["alternateNote"], json!("quarter"));
+    assert_eq!(stamped["shuffled"], json!(true));
+    let row: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.start.0, it.duration.0, it.item.0)).collect();
+    let section: Vec<_> = row.iter().copied().filter(|it| it.0 < beat * 4).collect();
+    assert_eq!(section.len(), 4, "{row:?}");
+    assert!(section.iter().all(|it| it.1 == beat), "each piece is the selected quarter note: {section:?}");
+    assert_eq!(section[0].2, ids[0], "index 0 stays");
+    assert_eq!(section[2].2, ids[0], "index 2 stays");
+    assert!(section[1].2 == ids[1] || section[1].2 == ids[2], "index 1 is another imported video: {section:?}");
+    assert!(section[3].2 == ids[1] || section[3].2 == ids[2], "index 3 is another imported video: {section:?}");
+    assert_eq!(row.iter().find(|it| it.0 == beat * 4).map(|it| it.2), Some(ids[1]), "the clip after the stamp stays");
+    assert_eq!(row.iter().find(|it| it.0 == beat * 5).map(|it| it.2), Some(ids[2]));
+    assert_eq!(s.undo().as_deref(), Some("Region stamp"));
+}
+
+#[test]
+fn an_alternate_stamp_replaces_odd_pieces_from_videos_that_are_only_in_the_project() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "AlternateBin", "fps": 24.0})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C"] {
+        ids.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    // A is the only video file. B and C are still color mattes, so they are not a second source.
+    s.edit("path", |p, _| {
+        let Some(item) = p.item_mut(filmcraft_project::ItemId(ids[0])) else { return Ok(()) };
+        let Some(media) = item.as_media_mut() else { return Ok(()) };
+        media.media = filmcraft_project::MediaRef::File { path: "/imports/shot/A.mp4".into() };
+        Ok(())
+    })
+    .unwrap();
+    s.execute("timeline.place", json!({"item": ids[0], "time": 0, "duration": beat * 4, "video": true, "audio": false})).unwrap();
+    let alone = s.execute("timeline.regionStamp", json!({"time": 0, "note": "bar", "alternate": true, "alternateNote": "quarter", "seed": 3})).unwrap();
+    assert_eq!(alone["shuffled"], json!(false), "one imported video is cut and left as that video");
+    let stayed: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| it.item.0).collect();
+    assert!(stayed.iter().all(|id| *id == ids[0]), "{stayed:?}");
+    assert_eq!(s.undo().as_deref(), Some("Region stamp"));
+
+    s.edit("paths", |p, _| {
+        for id in &ids[1..] {
+            let Some(item) = p.item_mut(filmcraft_project::ItemId(*id)) else { continue };
+            let name = item.name.clone();
+            let Some(media) = item.as_media_mut() else { continue };
+            media.media = filmcraft_project::MediaRef::File { path: format!("/imports/shot/{name}.mp4") };
+        }
+        Ok(())
+    })
+    .unwrap();
+    // B and C stay in the project. They are not clips on the timeline.
+    let stamped = s.execute("timeline.regionStamp", json!({"time": 0, "note": "bar", "alternate": true, "alternateNote": "quarter", "seed": 3})).unwrap();
+    assert_eq!(stamped["shuffled"], json!(true));
+    let section: Vec<_> =
+        s.active_sequence().unwrap().video_tracks[0].items.iter().filter(|it| it.start.0 < beat * 4).map(|it| (it.duration.0, it.item.0)).collect();
+    assert_eq!(section.len(), 4, "{section:?}");
+    assert!(section.iter().all(|it| it.0 == beat), "each piece is the selected quarter note: {section:?}");
+    assert_eq!(section[0].1, ids[0], "the first piece keeps its video");
+    assert_eq!(section[2].1, ids[0], "the third piece keeps its video");
+    assert!(section[1].1 == ids[1] || section[1].1 == ids[2], "the second piece takes another imported video: {section:?}");
+    assert!(section[3].1 == ids[1] || section[3].1 == ids[2], "the fourth piece takes another imported video: {section:?}");
+    assert_eq!(s.undo().as_deref(), Some("Region stamp"));
+}
+
+#[test]
+fn randomize_clip_replaces_one_clip_from_videos_imported_into_the_project() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Random", "fps": 24.0, "sampleRate": 48_000})).unwrap();
+    let dur = filmcraft_time::TICKS_PER_SECOND;
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C"] {
+        ids.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    s.edit("path", |p, _| {
+        let Some(item) = p.item_mut(filmcraft_project::ItemId(ids[0])) else { return Ok(()) };
+        let Some(media) = item.as_media_mut() else { return Ok(()) };
+        media.media = filmcraft_project::MediaRef::File { path: "/imports/shot/A.mp4".into() };
+        Ok(())
+    })
+    .unwrap();
+    s.execute("timeline.place", json!({"item": ids[0], "time": 0, "duration": dur, "video": true, "audio": false})).unwrap();
+    let dir = crate::media_test_util::tmp_dir("randomize-clip");
+    let path = dir.join("bed.wav");
+    std::fs::write(&path, crate::voiceover::write_wav_f32(&vec![0f32; 48_000], 48_000)).unwrap();
+    let audio = s.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+    s.execute("timeline.place", json!({"item": audio, "time": 0, "duration": dur, "video": false, "audio": true})).unwrap();
+    let video = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+    let song = s.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+    let history = s.history.undo.len();
+    let missing = s.execute("timeline.randomizeClip", json!({"clip": 9_999_999})).unwrap_err();
+    assert!(missing.to_string().contains("clip"), "{missing}");
+    let audio_clip = s.execute("timeline.randomizeClip", json!({"clip": song.id.0})).unwrap_err();
+    assert!(audio_clip.to_string().contains("video"), "{audio_clip}");
+    let alone = s.execute("timeline.randomizeClip", json!({"clip": video.0, "seed": 3})).unwrap_err();
+    assert!(alone.to_string().contains("import another video"), "{alone}");
+    assert_eq!(s.history.undo.len(), history, "a refused replace adds no undo step");
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].items[0].item.0, ids[0]);
+    assert_eq!(s.active_sequence().unwrap().audio_tracks[0].items[0].item.0, song.item.0);
+
+    s.edit("paths", |p, _| {
+        for id in &ids[1..] {
+            let Some(item) = p.item_mut(filmcraft_project::ItemId(*id)) else { continue };
+            let name = item.name.clone();
+            let Some(media) = item.as_media_mut() else { continue };
+            media.media = filmcraft_project::MediaRef::File { path: format!("/imports/shot/{name}.mp4") };
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active_sequence().unwrap().video_tracks[0].items[0].clone();
+    let replaced = s.execute("timeline.randomizeClip", json!({"clip": video.0, "seed": 3})).unwrap();
+    assert!(replaced["item"].as_u64() == Some(ids[1]) || replaced["item"].as_u64() == Some(ids[2]), "{replaced}");
+    let clip = s.active_sequence().unwrap().video_tracks[0].items[0].clone();
+    assert_eq!((clip.start, clip.duration), (before.start, before.duration));
+    assert!(clip.item.0 == ids[1] || clip.item.0 == ids[2], "the clip takes another imported video");
+    assert_ne!(clip.name, "A");
+    assert_eq!(s.active_sequence().unwrap().audio_tracks[0].items[0].item.0, song.item.0, "the song stays");
+    assert_eq!(s.history.undo.last().map(|e| e.0.as_str()), Some("Randomize clip"));
+
+    let kept = clip.item.0;
+    let undos = s.history.undo.len();
+    s.execute("timeline.setTrack", json!({"track": "V1", "locked": true})).unwrap();
+    let locked = s.execute("timeline.randomizeClip", json!({"clip": video.0, "seed": 4})).unwrap_err();
+    assert!(locked.to_string().contains("locked"), "{locked}");
+    assert_eq!(s.history.undo.len(), undos + 1, "locking the track is its own step, and the refused replace adds none");
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].items[0].item.0, kept);
+}
+
+#[test]
+fn align_to_rhythm_reads_the_song_and_pulls_a_drifted_cut_onto_the_quarter() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Align", "fps": 24.0, "sampleRate": 48_000})).unwrap();
+    let history = s.history.undo.len();
+    let no_tempo = s.execute("timeline.alignToRhythm", json!({})).unwrap_err();
+    assert!(no_tempo.to_string().contains("tempo"), "{no_tempo}");
+    assert_eq!(s.history.undo.len(), history);
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let item = s.execute("file.newColorMatte", json!({"name": "A", "seconds": 5.0})).unwrap()["item"].as_u64().unwrap();
+    let before_song = s.history.undo.len();
+    let no_song = s.execute("timeline.alignToRhythm", json!({})).unwrap_err();
+    assert!(no_song.to_string().contains("song"), "{no_song}");
+    assert_eq!(s.history.undo.len(), before_song, "a refused align adds no undo step");
+
+    let start = beat / 4 * 3;
+    s.execute("timeline.place", json!({"item": item, "time": start, "duration": beat, "video": true, "audio": false})).unwrap();
+    let dir = crate::media_test_util::tmp_dir("align-rhythm");
+    let path = dir.join("bed.wav");
+    std::fs::write(&path, crate::voiceover::write_wav_f32(&vec![0f32; 96_000], 48_000)).unwrap();
+    let audio = s.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+    s.execute("timeline.place", json!({"item": audio, "time": 0, "duration": beat * 4, "video": false, "audio": true})).unwrap();
+    let song = s.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+
+    let aligned = s.execute("timeline.alignToRhythm", json!({})).unwrap();
+    assert_eq!(aligned["moved"], json!(1));
+    let clip = &s.active_sequence().unwrap().video_tracks[0].items[0];
+    assert_eq!(clip.start.0, beat, "just after halfway between quarters lands on the next quarter");
+    assert_eq!(clip.duration.0, beat, "the end lands on the following quarter");
+    assert_eq!(clip.source_in.0, beat - start, "the picture under the cut stays the picture that was there");
+    let audio_now = &s.active_sequence().unwrap().audio_tracks[0].items[0];
+    assert_eq!((audio_now.start, audio_now.duration, audio_now.item.0), (song.start, song.duration, song.item.0));
+
+    let before = s.history.undo.len();
+    let still = s.execute("timeline.alignToRhythm", json!({})).unwrap();
+    assert_eq!(still["moved"], json!(0));
+    assert_eq!(s.history.undo.len(), before, "an aligned timeline adds no undo step");
+    assert_eq!(s.undo().as_deref(), Some("Align to Rhythm"));
+}
+
+#[test]
+fn a_region_stamp_fills_a_single_video_from_its_folder() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Folder", "fps": 24.0})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let beat = filmcraft_time::ticks_per_beat(120.0).unwrap();
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C", "Other"] {
+        ids.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    let folders = ["shot", "shot", "shot", "elsewhere"];
+    s.edit("paths", |p, _| {
+        for (id, folder) in ids.iter().zip(folders) {
+            let Some(item) = p.item_mut(filmcraft_project::ItemId(*id)) else { continue };
+            let name = item.name.clone();
+            let Some(media) = item.as_media_mut() else { continue };
+            media.media = filmcraft_project::MediaRef::File { path: format!("/imports/{folder}/{name}.mp4") };
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("timeline.place", json!({"item": ids[0], "time": 0, "duration": beat * 3, "video": true, "audio": false})).unwrap();
+    let stamped = s.execute("timeline.regionStamp", json!({"time": beat, "note": "quarter", "seed": 2})).unwrap();
+    assert_eq!(stamped["shuffled"], json!(true));
+    let row: Vec<_> =
+        s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| (it.start.0, it.end().0, it.item.0, it.source_in.0, it.duration.0)).collect();
+    let middle: Vec<_> = row.iter().copied().filter(|it| it.0 >= beat && it.0 < beat * 2).collect();
+    assert!(middle.len() > 1, "{row:?}");
+    assert!(middle.iter().any(|it| it.2 != ids[0]), "a cut takes another video from the folder: {middle:?}");
+    assert!(middle.iter().all(|it| it.2 == ids[0] || it.2 == ids[1] || it.2 == ids[2]), "only the imported folder: {middle:?}");
+    assert!(middle.windows(2).all(|w| w[0].2 != w[1].2), "{middle:?}");
+    assert_eq!(row.first().map(|it| it.2), Some(ids[0]));
+    assert_eq!(row.last().map(|it| it.2), Some(ids[0]));
+    assert_ne!(middle.first().map(|it| it.2), Some(ids[0]), "the cut beside the original video uses another file");
+    assert_ne!(middle.last().map(|it| it.2), Some(ids[0]));
+    for piece in &middle {
+        let media = s.project.item(filmcraft_project::ItemId(piece.2)).unwrap().duration().0;
+        assert!(piece.3 + piece.4 <= media, "source in {piece:?} fits in {media}");
+    }
+    assert_eq!(s.undo().as_deref(), Some("Region stamp"));
+}
+
+#[test]
+fn a_sliced_video_generator_can_shuffle_a_whole_song() {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name": "Long", "fps": 24.0, "sampleRate": 8_000})).unwrap();
+    s.execute("sequence.setTempo", json!({"bpm": 120.0})).unwrap();
+    let mut items = Vec::new();
+    for name in ["A", "B", "C", "D"] {
+        items.push(s.execute("file.newColorMatte", json!({"name": name, "seconds": 5.0})).unwrap()["item"].as_u64().unwrap());
+    }
+    let dir = crate::media_test_util::tmp_dir("video-generator-slice-song");
+    let sr = 8_000usize;
+    let beats = 520usize;
+    let samples = beats * sr / 2;
+    let path = dir.join("song.wav");
+    std::fs::write(&path, crate::voiceover::write_wav_f32(&vec![0f32; samples], 8_000)).unwrap();
+    let laid = s.execute("timeline.videoGenerator", json!({"items": items, "audio": &path, "slice": true, "sliceIntensity": 0.0, "seed": 1})).unwrap();
+    let n = laid["clips"].as_array().map(Vec::len).unwrap_or(0);
+    assert!(n > 500, "a song of {beats} beats is more than the old shuffle cap, got {n}");
+    let row: Vec<_> = s.active_sequence().unwrap().video_tracks[0].items.iter().map(|it| it.item.0).collect();
+    assert_eq!(row.len(), n);
+    assert!(row.windows(2).all(|w| w[0] != w[1]), "pieces of one source are not neighbours");
+    assert_eq!(s.undo().as_deref(), Some("Video generator"));
 }
 
 #[test]

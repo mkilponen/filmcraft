@@ -159,31 +159,47 @@ fn right_clicking_the_ruler_sets_the_timeline_to_a_tempo() {
     assert!(!ruler_label(&mut d).contains("BPM"), "the ruler is back to timecode");
 }
 
-/// A right-click on the ruler offers Pearl Necklace, and Cancel closes it without laying clips.
+/// A right-click on the ruler offers Video generator, and Cancel closes it without laying clips.
 #[test]
-fn right_clicking_the_ruler_opens_pearl_necklace() {
+fn right_clicking_the_ruler_opens_video_generator() {
     let mut d = Driver::demo();
     let (x, y) = d.centre("timeline.ruler");
     d.ok("ui.click", json!({"x": x + 300.0, "y": y, "button": "right"}));
-    assert!(has(&mut d, "timeline.menu.pearlNecklace"), "Pearl Necklace is offered");
-    d.ok("ui.click", json!({"id": "timeline.menu.pearlNecklace"}));
+    assert!(has(&mut d, "timeline.menu.videoGenerator"), "Video generator is offered");
+    assert!(has(&mut d, "timeline.menu.alignToRhythm"), "Align to Rhythm sits under Video generator");
+    d.ok("ui.click", json!({"id": "timeline.menu.videoGenerator"}));
     d.frames(3);
-    assert!(has(&mut d, "timelinePearl.folder"));
-    assert!(has(&mut d, "timelinePearl.transition"));
-    assert!(has(&mut d, "timelinePearl.audio"));
-    assert!(has(&mut d, "timelinePearl.sync"));
-    assert!(has(&mut d, "timelinePearl.density"));
-    assert!(has(&mut d, "timelinePearl.energy"));
-    assert!(has(&mut d, "timelinePearl.cancel"));
-    d.ok("ui.click", json!({"id": "timelinePearl.transition"}));
+    assert!(has(&mut d, "timelineVideoGenerator.folder"));
+    assert!(has(&mut d, "timelineVideoGenerator.transition"));
+    assert!(has(&mut d, "timelineVideoGenerator.song"));
+    assert!(has(&mut d, "timelineVideoGenerator.previewPlay"), "the form offers play");
+    assert!(has(&mut d, "timelineVideoGenerator.previewPause"), "the form offers pause");
+    assert!(has(&mut d, "timelineVideoGenerator.previewEnergy"), "the form offers a frequency analyser");
+    assert!(!has(&mut d, "timelineVideoGenerator.previewSummarise"), "bass, mids, and treble are the only energy view");
+    assert!(has(&mut d, "timelineVideoGenerator.previewWaveform"), "the form shows the song waveform");
+    assert!(has(&mut d, "timelineVideoGenerator.previewThresholdBass"), "bass has a cut threshold");
+    assert!(has(&mut d, "timelineVideoGenerator.previewThresholdMids"), "mids have a cut threshold");
+    assert!(has(&mut d, "timelineVideoGenerator.previewThresholdTreble"), "treble has a cut threshold");
+    assert!(has(&mut d, "timelineVideoGenerator.previewRelease"), "a release sets how soon the next crossing counts");
+    assert!(has(&mut d, "timelineVideoGenerator.previewClick"), "the guide click has a volume");
+    assert!(has(&mut d, "timelineVideoGenerator.previewMusic"), "the song has a volume");
+    assert!(!has(&mut d, "timelineVideoGenerator.audio"), "the song comes from the folder");
+    assert!(!has(&mut d, "timelineVideoGenerator.sync"), "the song is always synced");
+    assert!(has(&mut d, "timelineVideoGenerator.note"), "the form cuts on the tempo grid");
+    assert!(!has(&mut d, "timelineVideoGenerator.density"), "the marks replace transient density");
+    assert!(!has(&mut d, "timelineVideoGenerator.energy"), "the marks replace track energy");
+    assert!(!has(&mut d, "timelineVideoGenerator.slice"), "the form does not shuffle the marks");
+    assert!(!has(&mut d, "timelineVideoGenerator.transitionRandom"), "the form does not roll transitions");
+    assert!(has(&mut d, "timelineVideoGenerator.cancel"));
+    d.ok("ui.click", json!({"id": "timelineVideoGenerator.transition"}));
     d.frames(2);
-    assert!(has(&mut d, "timelinePearl.transition.cross_dissolve"));
-    d.ok("ui.click", json!({"id": "timelinePearl.transition.cross_dissolve"}));
+    assert!(has(&mut d, "timelineVideoGenerator.transition.cross_dissolve"));
+    d.ok("ui.click", json!({"id": "timelineVideoGenerator.transition.cross_dissolve"}));
     d.frames(2);
-    assert!(has(&mut d, "timelinePearl.note"), "a transition offers a note length");
-    d.ok("ui.click", json!({"id": "timelinePearl.cancel"}));
+    assert!(has(&mut d, "timelineVideoGenerator.note"), "a transition offers a note length");
+    d.ok("ui.click", json!({"id": "timelineVideoGenerator.cancel"}));
     d.frames(2);
-    assert!(!has(&mut d, "timelinePearl.folder"), "Cancel closes the dialog");
+    assert!(!has(&mut d, "timelineVideoGenerator.folder"), "Cancel closes the dialog");
 }
 
 /// A right-click on a clip, which is also the timeline, offers the same command.

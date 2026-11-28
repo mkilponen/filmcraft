@@ -30,6 +30,7 @@ pub mod design;
 pub mod ducking;
 pub mod effects;
 pub(crate) mod fft;
+pub use fft::band_levels;
 pub mod loudness;
 pub(crate) mod oversample;
 pub mod remix;

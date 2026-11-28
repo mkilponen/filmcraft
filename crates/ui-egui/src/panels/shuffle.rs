@@ -10,10 +10,16 @@ use crate::state::Tool;
 use filmcraft_project::{ClipId, TrackKind};
 
 /// A tools-panel or `tool.*` command picked `tool`. The Clip Shuffler toggles between highlighting
-/// and shuffling.
+/// and shuffling. The Region Stamp toggles off when it is picked again.
 pub fn on_tool_picked(app: &mut FilmcraftApp, tool: Tool) -> Result<Value, String> {
     if tool == Tool::ClipShuffler && app.ui.tool == Tool::ClipShuffler {
         return finish(app);
+    }
+    if tool == Tool::RegionStamp && app.ui.tool == Tool::RegionStamp {
+        return crate::panels::region_stamp::turn_off(app);
+    }
+    if tool == Tool::RandomizeClip && app.ui.tool == Tool::RandomizeClip {
+        return crate::panels::randomize_clip::turn_off(app);
     }
     if app.ui.tool == Tool::ClipShuffler {
         app.ui.shuffle_clips.clear();
@@ -22,6 +28,12 @@ pub fn on_tool_picked(app: &mut FilmcraftApp, tool: Tool) -> Result<Value, Strin
         app.ui.shuffle_clips.clear();
     }
     app.ui.tool = tool;
+    if tool == Tool::RegionStamp {
+        return crate::panels::region_stamp::announce(app);
+    }
+    if tool == Tool::RandomizeClip {
+        return crate::panels::randomize_clip::announce(app);
+    }
     Ok(json!({"tool": format!("{tool:?}"), "shuffled": false}))
 }
 

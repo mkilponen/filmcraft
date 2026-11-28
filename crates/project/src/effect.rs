@@ -16,6 +16,9 @@ mod audio;
 use crate::mask::Mask;
 pub use audio::{GEQ10_LABELS, GEQ20_LABELS, GEQ30_LABELS, PREMIERE_AUDIO_EFFECTS};
 
+mod touchdesigner;
+pub use touchdesigner::{DEFAULT_HOST, DEFAULT_PORT, PROCESSES};
+
 mod vfx;
 pub use vfx::{EASINGS, ECHO_OPERATORS, FRAME_LAYOUTS, LIGHT_IDS, SIMPLE_BLEND, TRACK_CHOICES, auto_point, ultra_key_setting};
 
@@ -880,6 +883,9 @@ fn build_effects() -> Vec<EffectDef> {
         }
     }
     vfx::apply_badges(&mut v);
+    // After badges: that pass marks every current video effect accelerated, and this one is a
+    // network round trip, not a GPU effect.
+    v.push(touchdesigner::def());
     v
 }
 
