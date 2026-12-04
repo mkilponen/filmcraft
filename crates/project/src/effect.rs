@@ -18,10 +18,11 @@ pub use audio::{GEQ10_LABELS, GEQ20_LABELS, GEQ30_LABELS, PREMIERE_AUDIO_EFFECTS
 
 mod touchdesigner;
 pub use touchdesigner::{
-    CABLES, CHAIN, CLIP_PORT, COMMANDS, DEFAULT_HOST, DEFAULT_PORT, GRID, MAX_COLS, MAX_LINKS, MAX_ROWS, MAX_SETUPS, OUT_PORT, PROCESSES, SOURCES, TdCable,
-    TdFamily, TdGrid, TdLink, TdSetup, TdSetupLink, TdSource, active_cables, attach_video_inputs, cable_would_cycle, cables_json, cables_of, chain_json,
-    chain_of, cook_order, default_setup, delete_setup, grid_json, grid_of, implicit_cables, incoming, incoming_at, is_link_key, link_key, module_family,
-    module_inputs, module_outputs, module_param_visible, prepare_setup, sanitize_cables, sources_json, sources_of, store_setup,
+    CABLES, CHAIN, CLIP_PORT, COMMANDS, DEFAULT_HOST, DEFAULT_PORT, ENVELOPE_NOTE, GRID, LFO_NOTE, MAX_COLS, MAX_LINKS, MAX_MODS, MAX_ROWS, MAX_SETUPS,
+    MAX_STAGE_MS, MODS, ModAt, NOTES, OUT_PORT, PROCESSES, SOURCES, TdCable, TdFamily, TdGrid, TdLink, TdMod, TdModKind, TdSetup, TdSetupLink, TdSource, WAVES,
+    active_cables, attach_video_inputs, cable_would_cycle, cables_json, cables_of, chain_json, chain_of, cook_order, default_setup, delete_setup, grid_json,
+    grid_of, implicit_cables, incoming, incoming_at, is_link_key, link_key, mod_signal, mods_from_value, mods_json, mods_of, modulate, module_family,
+    module_inputs, module_outputs, module_param_visible, note_ms, prepare_setup, sanitize_cables, sanitize_mods, sources_json, sources_of, store_setup,
 };
 
 mod vfx;

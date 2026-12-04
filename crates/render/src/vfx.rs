@@ -77,6 +77,14 @@ pub trait FxEnv: Sync {
     fn imported_picture(&self, _item: u64, _w: usize, _h: usize) -> Option<Vec<u8>> {
         None
     }
+    /// Sequence time now. Tempo-locked modulators count from the start of the timeline.
+    fn timeline_tick(&self) -> Option<Tick> {
+        None
+    }
+    /// Sequence tempo, in beats per minute, when the ruler is counting one.
+    fn tempo_bpm(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// The environment of a track item being rendered by [`crate::item_layer`].
@@ -187,6 +195,12 @@ impl FxEnv for ItemEnv<'_> {
     }
     fn source_size(&self) -> (u32, u32) {
         crate::source_size(self.project, self.item.item).unwrap_or((self.seq.settings.width, self.seq.settings.height))
+    }
+    fn timeline_tick(&self) -> Option<Tick> {
+        Some(self.t)
+    }
+    fn tempo_bpm(&self) -> Option<f64> {
+        self.seq.settings.tempo_bpm.filter(|bpm| filmcraft_time::checked_tempo(*bpm).is_ok())
     }
     fn imported_picture(&self, item: u64, w: usize, h: usize) -> Option<Vec<u8>> {
         crate::touchdesigner::frame_bytes(w, h)?;

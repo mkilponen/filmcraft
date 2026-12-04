@@ -6,10 +6,17 @@
 //! `timelineVideoGenerator.transition`, `timelineVideoGenerator.transition.<id>`, `timelineVideoGenerator.note`,
 //! `timelineVideoGenerator.note.<sixteenth|eighth|quarter>`,
 //! `timelineVideoGenerator.previewPlay`,
-//! `timelineVideoGenerator.previewPause`, `timelineVideoGenerator.previewEnergy`,
+//! `timelineVideoGenerator.previewPause`, `timelineVideoGenerator.previewNotes`,
+//! `timelineVideoGenerator.previewAlign`, `timelineVideoGenerator.previewAlignNote`,
+//! `timelineVideoGenerator.previewAlignNote.<n>`,
+//! `timelineVideoGenerator.previewPicture`, `timelineVideoGenerator.previewClips`, `timelineVideoGenerator.recycleVids`,
+//! `timelineVideoGenerator.previewClip.<n>.lock`, `timelineVideoGenerator.previewClip.<n>.refresh`,
+//! `timelineVideoGenerator.previewClip.<n>.td`,
+//! `timelineVideoGenerator.previewEnergy`,
 //! `timelineVideoGenerator.previewWaveform`,
 //! `timelineVideoGenerator.previewThresholdBass`, `timelineVideoGenerator.previewThresholdMids`,
-//! `timelineVideoGenerator.previewThresholdTreble`, `timelineVideoGenerator.previewRelease`,
+//! `timelineVideoGenerator.previewThresholdTreble`, `timelineVideoGenerator.previewReleaseBass`,
+//! `timelineVideoGenerator.previewReleaseMids`, `timelineVideoGenerator.previewReleaseTreble`,
 //! `timelineVideoGenerator.previewClick`, `timelineVideoGenerator.previewMusic`.
 
 use serde_json::json;
@@ -22,6 +29,11 @@ struct Row {
     path: String,
     name: String,
     on: bool,
+    /// Probed source length in ticks. Absent until read. Zero means the length could not be read,
+    /// and the clip then fills the gap, as the generator does for an unknown duration.
+    duration: Option<i64>,
+    /// Probe of the file, once read. The picture preview uses it; nothing is imported into the project.
+    info: Option<filmcraft_media::MediaInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +51,34 @@ struct Draft {
 
 fn draft_id() -> egui::Id {
     egui::Id::unique("timeline-video-generator-draft")
+}
+
+/// Space plays or stops the song preview while this form is open. A held key does not toggle
+/// again, and a text field keeps Space. The timeline's own Space binding never sees the press.
+pub(crate) fn take_preview_space(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(Some(draft)) = ctx.data(|m| m.get_temp::<Option<Draft>>(draft_id())) else { return };
+    let audio = draft.audio.clone();
+    let pressed = ctx.input_mut(|input| {
+        let repeating = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: true, modifiers, .. } if modifiers.is_none()
+            )
+        });
+        let down = input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        down && !repeating
+    });
+    if !pressed {
+        return;
+    }
+    let event = super::song_preview::toggle(app, ctx, &audio);
+    let Some(Some(mut draft)) = ctx.data(|m| m.get_temp::<Option<Draft>>(draft_id())) else { return };
+    match event {
+        super::song_preview::RowEvent::Failed(err) => draft.error = Some(err),
+        super::song_preview::RowEvent::Started => draft.error = None,
+        super::song_preview::RowEvent::Idle => return,
+    }
+    ctx.data_mut(|m| m.insert_temp(draft_id(), Some(draft)));
 }
 
 /// Open the dialog. Nothing is imported until OK.
@@ -61,6 +101,11 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let mut browse = false;
     let mut elems: Vec<(String, egui::Rect, String)> = Vec::new();
     let tempo = app.session.active_sequence().and_then(|q| q.settings.tempo_bpm);
+    let clips_pending = d.files.iter().any(|row| row.on && row.duration.is_none());
+    probe_next_duration(&mut d.files);
+    if clips_pending {
+        ctx.request_repaint();
+    }
     let form_w = (ctx.viewport_rect().width() * 0.8).max(360.0);
     egui::Window::new(tl!("Video generator"))
         .id(egui::Id::unique("Video generator"))
@@ -96,7 +141,21 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     let song_label = ui.label(song.clone());
                     elems.push(("timelineVideoGenerator.song".into(), song_label.rect, song));
                 });
-                match super::song_preview::row(app, ui, &d.audio, &mut elems) {
+                let event = {
+                    let slots: Vec<super::song_preview::VideoSlot<'_>> = d
+                        .files
+                        .iter()
+                        .filter(|row| row.on)
+                        .map(|row| super::song_preview::VideoSlot {
+                            name: row.name.as_str(),
+                            path: row.path.as_str(),
+                            ticks: row.duration.filter(|ticks| *ticks > 0),
+                            info: row.info.as_ref(),
+                        })
+                        .collect();
+                    super::song_preview::row(app, ui, &d.audio, &mut elems, &slots)
+                };
+                match event {
                     super::song_preview::RowEvent::Failed(err) => d.error = Some(err),
                     super::song_preview::RowEvent::Started => d.error = None,
                     super::song_preview::RowEvent::Idle => {}
@@ -156,8 +215,12 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
         });
     }
     if apply && !close {
-        let paths: Vec<String> = d.files.iter().filter(|f| f.on).map(|f| f.path.clone()).collect();
-        let mut params = json!({"paths": paths});
+        let files: Vec<String> = d.files.iter().filter(|f| f.on).map(|f| f.path.clone()).collect();
+        let picks = super::song_preview::clip_sources(ctx);
+        let mut params = json!({"paths": files});
+        if !picks.is_empty() && picks.iter().all(|index| files.get(*index).is_some()) {
+            params["clipOrder"] = json!(picks);
+        }
         let mut cut_on_thresholds = false;
         params["bin"] = json!(app.import_bin().0);
         if !d.audio.is_empty() || !d.transition.is_empty() {
@@ -172,15 +235,29 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
             let thresholds = [app.ui.preview_threshold_bass, app.ui.preview_threshold_mids, app.ui.preview_threshold_treble];
             let frame = app.session.sequence_rate().frame_duration().0;
             let bpm = app.session.active_sequence().and_then(|sequence| sequence.settings.tempo_bpm);
-            let cuts = super::song_preview::region_cut_ticks(ctx, &d.audio, thresholds, app.ui.preview_release_ms, frame, bpm).unwrap_or_default();
+            let release = [app.ui.preview_release_bass, app.ui.preview_release_mids, app.ui.preview_release_treble];
+            let cuts = super::song_preview::region_cut_ticks(ctx, &d.audio, thresholds, release, frame, bpm).unwrap_or_default();
             params["regionCuts"] = json!(cuts);
             cut_on_thresholds = true;
         }
         match app.session.execute("timeline.videoGenerator", params) {
             Ok(v) => {
-                let n = v["clips"].as_array().map(Vec::len).unwrap_or(0);
+                let ids: Vec<u64> = v["clips"].as_array().map(|arr| arr.iter().filter_map(|item| item.as_u64()).collect()).unwrap_or_default();
+                let n = ids.len();
+                let mut td_error: Option<String> = None;
+                for (id, setup) in ids.iter().copied().zip(super::song_preview::clip_td_payloads(ctx)) {
+                    let Some(mut setup) = setup else { continue };
+                    if let Some(obj) = setup.as_object_mut() {
+                        obj.insert("clips".to_string(), json!([id]));
+                    }
+                    if let Err(e) = app.session.execute("clip.touchDesigner", setup) {
+                        td_error.get_or_insert_with(|| e.to_string());
+                    }
+                }
                 let transitions = v["transitions"].as_u64().unwrap_or(0);
-                app.ui.status = if cut_on_thresholds {
+                app.ui.status = if let Some(error) = td_error {
+                    error
+                } else if cut_on_thresholds {
                     tlf!("{n} clips cut on the marks", n = n)
                 } else if transitions > 0 {
                     tlf!("{n} clips laid, one quarter note each, with {transitions} transitions", n = n, transitions = transitions)
@@ -271,7 +348,7 @@ fn media_of(listed: &serde_json::Value) -> (Vec<Row>, Vec<Row>) {
             }
             let Some(path) = entry["path"].as_str() else { continue };
             let name = entry["name"].as_str().unwrap_or(path).to_string();
-            let row = Row { path: path.to_string(), name, on: true };
+            let row = Row { path: path.to_string(), name, on: true, duration: None, info: None };
             match entry["kind"].as_str() {
                 Some("video") => videos.push(row),
                 Some("audio") => audios.push(row),
@@ -301,4 +378,26 @@ fn folder_error(videos: usize, audios: usize) -> Option<String> {
 
 fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path).to_string()
+}
+
+/// Read one video length per frame, so opening a folder does not stall the form on every file.
+fn probe_next_duration(files: &mut [Row]) {
+    let Some(row) = files.iter_mut().find(|row| row.on && row.duration.is_none()) else { return };
+    let Some(info) = opened_info(&row.path) else {
+        row.duration = Some(0);
+        return;
+    };
+    let ticks = info.duration.0;
+    row.duration = Some(if ticks > 0 { ticks } else { 0 });
+    if info.video.is_some() {
+        row.info = Some(info);
+    }
+}
+
+fn opened_info(path: &str) -> Option<filmcraft_media::MediaInfo> {
+    if path.is_empty() {
+        return None;
+    }
+    let source = filmcraft_media::open_path(std::path::Path::new(path), &[]).ok()?;
+    Some(source.info().clone())
 }

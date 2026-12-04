@@ -18,7 +18,9 @@
 //! `regionCuts` is a list of tick offsets from the start of the song. When it is present, those
 //! moments are the cuts: the form sends each place bass, mids, or treble rise through a
 //! threshold. Marks closer than a frame to the previous cut are dropped. An empty list lays one
-//! clip across the song. Density and energy are not read for that pass.
+//! clip across the song. Density and energy are not read for that pass. `clipOrder` is a list of
+//! indexes into the imported videos, one per clip. A clip past the end of that list uses the
+//! repeating folder order. An index past the videos is refused.
 //!
 //! `slice` lays that row first, then cuts it again and shuffles the shots. `sliceIntensity`
 //! is 0 to 1: 0 cuts every bar, and 1 cuts a random 32nd or 16th note, on a 32nd-note hit
@@ -49,7 +51,7 @@ pub fn commands() -> Vec<CommandSpec> {
         label: "Video generator…",
         menu: &[],
         shortcut: None,
-        params: r#"{"items":[id]?,"paths":[str]?,"time":ticks?,"bin":binId?,"transition":str?,"transitionNote":"sixteenth|eighth|quarter"?,"transitionRandom":bool=false,"transitionLikelihood":0..1=1,"audio":path?,"sync":bool=false,"density":0..1=1,"energy":0..1=0,"regionCuts":[ticks]?,"slice":bool=false,"sliceIntensity":0..1=0,"seed":u64?}"#,
+        params: r#"{"items":[id]?,"paths":[str]?,"time":ticks?,"bin":binId?,"transition":str?,"transitionNote":"sixteenth|eighth|quarter"?,"transitionRandom":bool=false,"transitionLikelihood":0..1=1,"audio":path?,"sync":bool=false,"density":0..1=1,"energy":0..1=0,"regionCuts":[ticks]?,"clipOrder":[int]?,"slice":bool=false,"sliceIntensity":0..1=0,"seed":u64?}"#,
         enabled: has_seq,
         run: lay,
         journal: true,
@@ -92,6 +94,7 @@ fn lay(s: &mut Session, p: &Value) -> Result<Value> {
     let slice_intensity = if slice { slice_intensity_param(p)? } else { 0.0 };
     let seed = seed_param(p)?;
     let region_marks = region_cuts_param(p)?;
+    let clip_order = clip_order_param(p)?;
     if region_marks.is_some() && audio_path.is_none() {
         return Err(bad(CMD, "region cuts need an audio file"));
     }
@@ -135,7 +138,12 @@ fn lay(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut out = Vec::with_capacity(placed_n);
         for i in 0..placed_n {
-            let item = ids[i % ids.len()];
+            let Some(idx) = ordered_source(i, ids.len(), clip_order.as_deref()) else {
+                return Err(bad(CMD, "clip order points past the videos"));
+            };
+            let Some(item) = ids.get(idx).copied() else {
+                return Err(bad(CMD, "clip order points past the videos"));
+            };
             let pi = s.project.item(item).ok_or_else(|| bad(CMD, "no such item"))?;
             if !pi.has_video() {
                 return Err(bad(CMD, "each clip needs a picture"));
@@ -342,6 +350,34 @@ fn energy_param(p: &Value) -> Result<f64> {
         Some(e) if e.is_finite() && (0.0..=1.0).contains(&e) => Ok(e),
         Some(_) => Err(bad(CMD, "track energy is from 0 to 1")),
     }
+}
+
+/// Which imported video fills slot `slot`. `order` is one index per clip. A missing entry repeats
+/// the folder. `None` when there are no videos, or an entry points past them.
+fn ordered_source(slot: usize, sources: usize, order: Option<&[usize]>) -> Option<usize> {
+    if sources == 0 {
+        return None;
+    }
+    let idx = order.and_then(|list| list.get(slot)).copied().unwrap_or(slot % sources);
+    if idx < sources { Some(idx) } else { None }
+}
+
+fn clip_order_param(p: &Value) -> Result<Option<Vec<usize>>> {
+    let Some(value) = p.get("clipOrder") else { return Ok(None) };
+    let Some(list) = value.as_array() else {
+        return Err(bad(CMD, "clip order is a list of video indexes"));
+    };
+    if list.len() > MAX_PLACED {
+        return Err(bad(CMD, "clip order is too long"));
+    }
+    let mut order = Vec::with_capacity(list.len());
+    for value in list {
+        let Some(idx) = value.as_u64().and_then(|n| usize::try_from(n).ok()) else {
+            return Err(bad(CMD, "clip order is a list of video indexes"));
+        };
+        order.push(idx);
+    }
+    Ok(Some(order))
 }
 
 fn region_cuts_param(p: &Value) -> Result<Option<Vec<i64>>> {
@@ -726,4 +762,19 @@ fn nearest_beat(tick: Tick, step: i64) -> Tick {
 fn clip_duration(available: Tick, beat: Tick, frame: Tick) -> Tick {
     let want = if available.0 > 0 { available.min(beat) } else { beat };
     want.max(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ordered_source;
+
+    #[test]
+    fn clip_order_keeps_a_locked_slot_and_repeats_after_the_list() {
+        assert_eq!(ordered_source(0, 3, Some(&[2, 0])), Some(2));
+        assert_eq!(ordered_source(1, 3, Some(&[2, 0])), Some(0));
+        assert_eq!(ordered_source(2, 3, Some(&[2, 0])), Some(2), "a clip past the order repeats the folder");
+        assert_eq!(ordered_source(4, 3, None), Some(1));
+        assert_eq!(ordered_source(0, 0, None), None);
+        assert_eq!(ordered_source(0, 2, Some(&[9])), None, "an index past the videos is refused");
+    }
 }

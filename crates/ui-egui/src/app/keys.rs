@@ -41,6 +41,10 @@ impl FilmcraftApp {
             let _ = self.session.execute("trim.cancelDynamic", json!({}));
         }
         panels::masks::pen_take_back(self, ctx, text_focused);
+        // The video generator's preview hears Space before the timeline's play binding.
+        if !text_focused {
+            panels::video_generator::take_preview_space(self, ctx);
+        }
         let fire = ctx.input_mut(|i| self.match_shortcuts(i, text_focused, divider_focused, label_selected));
         self.fire_shortcuts(ctx, fire);
     }

@@ -92,6 +92,8 @@ pub const CABLES: &str = "td.cables";
 pub const SOURCES: &str = "td.sources";
 /// Text parameter that stores where Clip and Out sit on the grid.
 pub const GRID: &str = "td.grid";
+/// Text parameter that stores LFOs and envelopes assigned to module parameters.
+pub const MODS: &str = "td.mods";
 /// Columns on the module grid, including the empty margin a module can be dragged into.
 pub const MAX_COLS: u16 = 12;
 /// Rows on the module grid. A row is only a place to sit. It does not decide what a module does.
@@ -104,6 +106,21 @@ pub const OUT_PORT: u32 = u32::MAX;
 pub const MAX_LINKS: usize = 32;
 /// How many named setups the preferences file keeps. A longer list would grow without a bound.
 pub const MAX_SETUPS: usize = 32;
+/// How many LFOs and envelopes one clip may assign. Keeps a project file from allocating without limit.
+pub const MAX_MODS: usize = 16;
+/// Longest attack, decay or release, in milliseconds.
+pub const MAX_STAGE_MS: f64 = 60_000.0;
+/// Note lengths the LFO rate and the envelope length can use. A bar is four beats, the same bar the
+/// timeline ruler counts.
+pub const NOTES: &[&str] = &["1/16", "1/8", "1/4", "1/2", "1 bar", "2 bars", "4 bars"];
+/// Beats (quarter notes) in each [`NOTES`] entry.
+const NOTE_BEATS: [f64; 7] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
+/// LFO shapes. `0` is a sine, `1` a triangle, `2` a square.
+pub const WAVES: &[&str] = &["Sine", "Triangle", "Square"];
+/// A quarter note: one LFO cycle per beat.
+pub const LFO_NOTE: u32 = 2;
+/// One bar: the envelope the dialog starts with.
+pub const ENVELOPE_NOTE: u32 = 4;
 
 /// One module in a chain. `id` does not change when the chain is reordered, so keyframes on
 /// `td.l{id}.{param}` keep pointing at the same module.
@@ -170,6 +187,9 @@ pub struct TdSetup {
     pub host: String,
     #[serde(default = "default_port_f64")]
     pub port: f64,
+    /// LFOs and envelopes assigned to module parameters. Missing on a setup saved before modulators.
+    #[serde(default)]
+    pub mods: Vec<TdMod>,
 }
 
 /// One module stored in a [`TdSetup`], with that module's own control values.
@@ -239,6 +259,342 @@ pub fn grid_of(e: &EffectInstance) -> TdGrid {
     grid.out_col = grid.out_col.min(MAX_COLS.saturating_sub(1));
     grid.out_row = grid.out_row.min(MAX_ROWS.saturating_sub(1));
     grid
+}
+
+/// One LFO or envelope. It drives one float parameter of one module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TdModKind {
+    Lfo,
+    Envelope,
+}
+
+/// An assignment from an LFO or an envelope onto a module parameter.
+///
+/// The rate and the envelope length are a note in [`NOTES`]. At the sequence tempo that note is a
+/// span of time, and the envelope's attack, decay and release are milliseconds inside that span.
+/// A missing tempo leaves the parameter where the slider set it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TdMod {
+    pub id: u32,
+    pub kind: TdModKind,
+    /// Module link this drives.
+    pub link: u32,
+    /// Parameter id on that module, such as `td.blur.size`.
+    pub param: String,
+    /// How far the modulator moves the parameter, `0..=100`.
+    #[serde(default = "full_depth")]
+    pub depth: f64,
+    /// Index into [`NOTES`].
+    #[serde(default = "default_note")]
+    pub note: u32,
+    /// Index into [`WAVES`]. Used by an LFO.
+    #[serde(default)]
+    pub wave: u32,
+    #[serde(default = "default_attack")]
+    pub attack_ms: f64,
+    #[serde(default = "default_decay")]
+    pub decay_ms: f64,
+    /// Sustain level, `0..=100`.
+    #[serde(default = "default_sustain")]
+    pub sustain: f64,
+    #[serde(default = "default_release")]
+    pub release_ms: f64,
+}
+
+fn full_depth() -> f64 {
+    100.0
+}
+
+fn default_note() -> u32 {
+    LFO_NOTE
+}
+
+fn default_attack() -> f64 {
+    10.0
+}
+
+fn default_decay() -> f64 {
+    80.0
+}
+
+fn default_sustain() -> f64 {
+    70.0
+}
+
+fn default_release() -> f64 {
+    120.0
+}
+
+impl TdMod {
+    /// An LFO on `param` of `link`, one cycle per quarter note, full depth.
+    pub fn lfo(id: u32, link: u32, param: impl Into<String>) -> Self {
+        Self {
+            id,
+            kind: TdModKind::Lfo,
+            link,
+            param: param.into(),
+            depth: full_depth(),
+            note: LFO_NOTE,
+            wave: 0,
+            attack_ms: default_attack(),
+            decay_ms: default_decay(),
+            sustain: default_sustain(),
+            release_ms: default_release(),
+        }
+    }
+
+    /// An envelope on `param` of `link`, one bar long.
+    pub fn envelope(id: u32, link: u32, param: impl Into<String>) -> Self {
+        Self { kind: TdModKind::Envelope, note: ENVELOPE_NOTE, ..Self::lfo(id, link, param) }
+    }
+}
+
+/// Milliseconds in note `note` at `bpm`. `None` when the note or the tempo cannot be used.
+pub fn note_ms(note: u32, bpm: f64) -> Option<f64> {
+    let beats = NOTE_BEATS.get(note as usize).copied()?;
+    let bpm = filmcraft_time::checked_tempo(bpm).ok()?;
+    let ms = beats * 60_000.0 / bpm;
+    if ms.is_finite() && ms > 0.0 { Some(ms) } else { None }
+}
+
+/// Ticks in note `note` at `bpm`. `None` when the note or the tempo cannot be used.
+fn note_ticks(note: u32, bpm: f64) -> Option<i64> {
+    let beats = NOTE_BEATS.get(note as usize).copied()?;
+    let per = filmcraft_time::ticks_per_beat(bpm)?;
+    let ticks = (per as f64) * beats;
+    let rounded = ticks.round();
+    if rounded < 1.0 || rounded > i64::MAX as f64 { None } else { Some(rounded as i64) }
+}
+
+/// LFO output in `-1..=1`, or envelope output in `0..=1`. `None` when there is no usable tempo,
+/// so the parameter stays on its slider.
+pub fn mod_signal(m: &TdMod, tick: filmcraft_time::Tick, bpm: Option<f64>) -> Option<f64> {
+    let bpm = bpm.filter(|bpm| filmcraft_time::checked_tempo(*bpm).is_ok())?;
+    let cycle = note_ticks(m.note, bpm)?;
+    if cycle <= 0 {
+        return None;
+    }
+    let pos = tick.0.rem_euclid(cycle);
+    let phase = pos as f64 / cycle as f64;
+    match m.kind {
+        TdModKind::Lfo => Some(lfo_wave(m.wave, phase)),
+        TdModKind::Envelope => {
+            let length = note_ms(m.note, bpm)?;
+            Some(envelope_level(m.attack_ms, m.decay_ms, m.sustain / 100.0, m.release_ms, length, phase * length))
+        }
+    }
+}
+
+fn lfo_wave(wave: u32, phase: f64) -> f64 {
+    let p = phase.rem_euclid(1.0);
+    match wave {
+        1 => {
+            if p < 0.5 {
+                -1.0 + 4.0 * p
+            } else {
+                3.0 - 4.0 * p
+            }
+        }
+        2 => {
+            if p < 0.5 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+        _ => (p * std::f64::consts::TAU).sin(),
+    }
+}
+
+/// Envelope level `0..=1` at `pos_ms` inside a cycle of `length_ms`.
+///
+/// Attack rises from 0 to 1, decay falls from 1 to `sustain`, and release falls from `sustain`
+/// to 0 at the end of the note. When the three stages are longer than the note they are scaled
+/// so they still fit, and the sustain hold disappears.
+fn envelope_level(attack_ms: f64, decay_ms: f64, sustain: f64, release_ms: f64, length_ms: f64, pos_ms: f64) -> f64 {
+    if !length_ms.is_finite() || length_ms <= 0.0 {
+        return 0.0;
+    }
+    let mut attack = attack_ms.max(0.0);
+    let mut decay = decay_ms.max(0.0);
+    let mut release = release_ms.max(0.0);
+    if !attack.is_finite() {
+        attack = 0.0;
+    }
+    if !decay.is_finite() {
+        decay = 0.0;
+    }
+    if !release.is_finite() {
+        release = 0.0;
+    }
+    let sum = attack + decay + release;
+    if sum > length_ms && sum > 0.0 {
+        let scale = length_ms / sum;
+        attack *= scale;
+        decay *= scale;
+        release *= scale;
+    }
+    let sustain = if sustain.is_finite() { sustain.clamp(0.0, 1.0) } else { 0.0 };
+    let pos = if pos_ms.is_finite() { pos_ms.clamp(0.0, length_ms) } else { 0.0 };
+    if pos < attack {
+        if attack <= f64::EPSILON { 1.0 } else { pos / attack }
+    } else if pos < attack + decay {
+        let t = if decay <= f64::EPSILON { 1.0 } else { (pos - attack) / decay };
+        1.0 + (sustain - 1.0) * t
+    } else if pos < length_ms - release {
+        sustain
+    } else {
+        let into = pos - (length_ms - release);
+        let t = if release <= f64::EPSILON { 1.0 } else { (into / release).clamp(0.0, 1.0) };
+        sustain * (1.0 - t)
+    }
+}
+
+/// Where and when a modulator is applied.
+pub struct ModAt<'a> {
+    pub link: u32,
+    pub param: &'a str,
+    pub tick: filmcraft_time::Tick,
+    pub bpm: Option<f64>,
+}
+
+/// `base` after every modulator aimed at `at.param` of `at.link`. An LFO swings around the slider.
+/// An envelope treats the slider as the top and the parameter minimum as the bottom.
+pub fn modulate(base: f64, min: f64, max: f64, mods: &[TdMod], at: ModAt<'_>) -> f64 {
+    if !base.is_finite() {
+        return if min.is_finite() { min } else { 0.0 };
+    }
+    let mut value = base;
+    for m in mods.iter().filter(|m| m.link == at.link && m.param == at.param).take(MAX_MODS) {
+        let Some(signal) = mod_signal(m, at.tick, at.bpm) else { continue };
+        let depth = if m.depth.is_finite() { m.depth.clamp(0.0, 100.0) / 100.0 } else { 0.0 };
+        value = match m.kind {
+            TdModKind::Lfo => {
+                let span = if min <= max && min.is_finite() && max.is_finite() { max - min } else { 0.0 };
+                value + span * depth * 0.5 * signal.clamp(-1.0, 1.0)
+            }
+            TdModKind::Envelope => {
+                let floor = if min.is_finite() { min } else { value };
+                value - (value - floor) * depth * (1.0 - signal.clamp(0.0, 1.0))
+            }
+        };
+    }
+    if min <= max && min.is_finite() && max.is_finite() { value.clamp(min, max) } else { value }
+}
+
+/// Modulators stored on an effect. A missing or unreadable value is none.
+pub fn mods_of(e: &EffectInstance) -> Vec<TdMod> {
+    let Some(p) = e.param(MODS) else { return Vec::new() };
+    let ParamValue::Text(s) = &p.value else { return Vec::new() };
+    parse_mods(s)
+}
+
+/// JSON for [`MODS`].
+pub fn mods_json(mods: &[TdMod]) -> String {
+    serde_json::to_string(mods).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Read a command's `mods` list. A bad entry is an error, so a request cannot store a modulator
+/// that does not point at a float parameter on the chain.
+pub fn mods_from_value(v: &serde_json::Value, links: &[TdLink]) -> Result<Vec<TdMod>, &'static str> {
+    let Some(arr) = v.as_array() else { return Err("modulators must be a list") };
+    if arr.len() > MAX_MODS {
+        return Err("too many modulators");
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else { return Err("each modulator must be an object") };
+        let id = obj.get("id").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or("each modulator needs an id")?;
+        if id == 0 || id == OUT_PORT || !seen.insert(id) {
+            return Err("modulator ids must be unique and non-zero");
+        }
+        let kind = match obj.get("kind").and_then(serde_json::Value::as_str) {
+            Some("lfo") => TdModKind::Lfo,
+            Some("envelope") => TdModKind::Envelope,
+            _ => return Err("a modulator is an lfo or an envelope"),
+        };
+        let link = obj.get("link").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or("a modulator needs a module")?;
+        let Some(module) = links.iter().find(|l| l.id == link).map(|l| l.module) else {
+            return Err("that module is not in the chain");
+        };
+        let param = obj.get("param").and_then(serde_json::Value::as_str).ok_or("a modulator needs a parameter")?;
+        if param.len() > 64 || param.chars().any(|c| c.is_control()) || !is_float_param(module, param) {
+            return Err("that parameter cannot be modulated");
+        }
+        let note_default = if kind == TdModKind::Envelope { ENVELOPE_NOTE } else { LFO_NOTE };
+        out.push(TdMod {
+            id,
+            kind,
+            link,
+            param: param.to_string(),
+            depth: ranged(obj, "depth", full_depth(), 0.0, 100.0, "depth must be from 0 to 100")?,
+            note: ranged_u32(obj, "note", note_default, NOTES.len(), "that note length is not in the list")?,
+            wave: ranged_u32(obj, "wave", 0, WAVES.len(), "that wave is not in the list")?,
+            attack_ms: ranged(obj, "attackMs", default_attack(), 0.0, MAX_STAGE_MS, "attack must be from 0 to 60000 milliseconds")?,
+            decay_ms: ranged(obj, "decayMs", default_decay(), 0.0, MAX_STAGE_MS, "decay must be from 0 to 60000 milliseconds")?,
+            sustain: ranged(obj, "sustain", default_sustain(), 0.0, 100.0, "sustain must be from 0 to 100")?,
+            release_ms: ranged(obj, "releaseMs", default_release(), 0.0, MAX_STAGE_MS, "release must be from 0 to 60000 milliseconds")?,
+        });
+    }
+    Ok(out)
+}
+
+fn ranged(obj: &serde_json::Map<String, serde_json::Value>, key: &str, default: f64, min: f64, max: f64, err: &'static str) -> Result<f64, &'static str> {
+    let Some(v) = obj.get(key) else { return Ok(default) };
+    let Some(n) = v.as_f64() else { return Err(err) };
+    if n.is_finite() && (min..=max).contains(&n) { Ok(n) } else { Err(err) }
+}
+
+fn ranged_u32(obj: &serde_json::Map<String, serde_json::Value>, key: &str, default: u32, len: usize, err: &'static str) -> Result<u32, &'static str> {
+    let Some(v) = obj.get(key) else { return Ok(default) };
+    let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) else { return Err(err) };
+    if (n as usize) < len { Ok(n) } else { Err(err) }
+}
+
+/// Drop modulators that do not point at a float parameter of a module still in the chain.
+pub fn sanitize_mods(links: &[TdLink], mods: &[TdMod]) -> Vec<TdMod> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for m in mods {
+        if out.len() >= MAX_MODS {
+            break;
+        }
+        let Some(module) = links.iter().find(|link| link.id == m.link).map(|link| link.module) else { continue };
+        if m.id == 0 || m.id == OUT_PORT || !seen.insert(m.id) || m.param.len() > 64 || !is_float_param(module, &m.param) {
+            continue;
+        }
+        let mut m = m.clone();
+        m.depth = if m.depth.is_finite() { m.depth.clamp(0.0, 100.0) } else { full_depth() };
+        m.note = if (m.note as usize) < NOTES.len() { m.note } else { default_note() };
+        m.wave = if (m.wave as usize) < WAVES.len() { m.wave } else { 0 };
+        m.attack_ms = stage_ms(m.attack_ms, default_attack());
+        m.decay_ms = stage_ms(m.decay_ms, default_decay());
+        m.sustain = if m.sustain.is_finite() { m.sustain.clamp(0.0, 100.0) } else { default_sustain() };
+        m.release_ms = stage_ms(m.release_ms, default_release());
+        out.push(m);
+    }
+    out
+}
+
+fn stage_ms(v: f64, default: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, MAX_STAGE_MS) } else { default }
+}
+
+fn is_float_param(module: u32, id: &str) -> bool {
+    let Some(name) = PROCESSES.get(module as usize).copied() else { return false };
+    module_params().into_iter().any(|def| def.group == Some(name) && def.id == id && matches!(def.kind, ParamKind::Float { .. }))
+}
+
+fn parse_mods(s: &str) -> Vec<TdMod> {
+    if s.trim().is_empty() || s.len() > 32_768 {
+        return Vec::new();
+    }
+    let Ok(raw) = serde_json::from_str::<Vec<TdMod>>(s) else { return Vec::new() };
+    // The chain is not known here. Callers that have it run [`sanitize_mods`].
+    raw.into_iter().take(MAX_MODS).filter(|m| m.id != 0 && m.id != OUT_PORT && m.param.len() <= 64 && !m.param.chars().any(|c| c.is_control())).collect()
 }
 
 /// Video inputs stored on an effect. A missing or unreadable value is none.
@@ -578,7 +934,16 @@ pub fn default_setup() -> TdSetup {
     let links = vec![TdSetupLink { id: 1, module: 0, values: module_defaults(0), col: 1, row: 0, placed: true }];
     let td_links: Vec<TdLink> = links.iter().map(setup_link).collect();
     let grid = TdGrid { clip_col: 0, clip_row: 0, out_col: 2, out_row: 0, placed: true };
-    TdSetup { name: String::new(), links, cables: implicit_cables(&td_links), sources: Vec::new(), grid, host: default_host_string(), port: default_port_f64() }
+    TdSetup {
+        name: String::new(),
+        links,
+        cables: implicit_cables(&td_links),
+        sources: Vec::new(),
+        grid,
+        host: default_host_string(),
+        port: default_port_f64(),
+        mods: Vec::new(),
+    }
 }
 
 /// Check a setup and drop anything that cannot cook: a bad name, an unknown module, a cable to a
@@ -613,6 +978,7 @@ pub fn prepare_setup(mut setup: TdSetup) -> Result<TdSetup, &'static str> {
         source.row = source.row.min(MAX_ROWS.saturating_sub(1));
     }
     setup.cables = sanitize_cables(&td_links, &setup.sources, &setup.cables);
+    setup.mods = sanitize_mods(&td_links, &setup.mods);
     setup.grid.clip_col = setup.grid.clip_col.min(MAX_COLS.saturating_sub(1));
     setup.grid.clip_row = setup.grid.clip_row.min(MAX_ROWS.saturating_sub(1));
     setup.grid.out_col = setup.grid.out_col.min(MAX_COLS.saturating_sub(1));
@@ -867,6 +1233,14 @@ pub(super) fn def() -> EffectDef {
         animatable: false,
         group: Some("Internal"),
     });
+    params.push(ParamDef {
+        id: MODS,
+        label: "Modulators",
+        kind: ParamKind::Text,
+        default: ParamValue::Text(String::new()),
+        animatable: false,
+        group: Some("Internal"),
+    });
     EffectDef {
         id: "touchdesigner",
         name: "TouchDesigner",
@@ -1016,6 +1390,7 @@ mod tests {
             grid: TdGrid::default(),
             host: " ".into(),
             port: -1.0,
+            mods: vec![TdMod::lfo(1, 1, "td.distort.shift"), TdMod::lfo(2, 1, "missing")],
         };
         let mut setups = Vec::new();
         store_setup(&mut setups, setup).unwrap();
@@ -1031,6 +1406,8 @@ mod tests {
         assert!(saved.sources.is_empty(), "a saved graph keeps the cables the user made");
         assert!(saved.cables.iter().any(|cable| cable.from == 1 && cable.to == 2));
         assert!(saved.cables.iter().all(|cable| cable.from != 9));
+        assert_eq!(saved.mods.len(), 1, "a modulator aimed at a missing parameter is dropped");
+        assert_eq!(saved.mods[0].param, "td.distort.shift");
         store_setup(&mut setups, TdSetup { name: "look".into(), ..default_setup() }).unwrap();
         assert_eq!(setups.len(), 1);
         assert_eq!(setups[0].name, "look");
@@ -1051,5 +1428,41 @@ mod tests {
         assert_eq!(start.cables, implicit_cables(&[TdLink::new(1, 0)]));
         assert!(start.grid.placed);
         assert_eq!((start.links[0].col, start.links[0].row), (1, 0));
+        assert!(start.mods.is_empty());
+    }
+
+    #[test]
+    fn an_envelope_uses_the_tempo_for_its_length_and_milliseconds_for_its_stages() {
+        assert_eq!(note_ms(ENVELOPE_NOTE, 120.0).unwrap().round() as i64, 2_000);
+        assert_eq!(note_ms(LFO_NOTE, 120.0).unwrap().round() as i64, 500);
+        assert!(note_ms(0, 0.0).is_none());
+        assert!(note_ms(99, 120.0).is_none());
+        let env = TdMod { attack_ms: 100.0, decay_ms: 0.0, sustain: 100.0, release_ms: 0.0, ..TdMod::envelope(1, 1, "td.blur.size") };
+        assert_eq!(mod_signal(&env, filmcraft_time::Tick::ZERO, Some(120.0)).unwrap(), 0.0);
+        let peak = filmcraft_time::Tick::from_seconds_f64(0.1);
+        assert!((mod_signal(&env, peak, Some(120.0)).unwrap() - 1.0).abs() < 0.02);
+        let held = filmcraft_time::Tick::from_seconds_f64(1.0);
+        assert!((mod_signal(&env, held, Some(120.0)).unwrap() - 1.0).abs() < 1e-6);
+        assert!(mod_signal(&env, peak, None).is_none());
+        let at_bottom =
+            modulate(40.0, 0.0, 100.0, &[env.clone()], ModAt { link: 1, param: "td.blur.size", tick: filmcraft_time::Tick::ZERO, bpm: Some(120.0) });
+        assert!(at_bottom.abs() < 1e-6, "{at_bottom}");
+        let at_top = modulate(40.0, 0.0, 100.0, &[env], ModAt { link: 1, param: "td.blur.size", tick: peak, bpm: Some(120.0) });
+        assert!((at_top - 40.0).abs() < 1.0, "{at_top}");
+        let lfo = TdMod::lfo(2, 1, "td.blur.size");
+        let quarter = filmcraft_time::ticks_per_beat(120.0).unwrap();
+        let crest = filmcraft_time::Tick(quarter / 4);
+        let swung = modulate(50.0, 0.0, 100.0, &[lfo], ModAt { link: 1, param: "td.blur.size", tick: crest, bpm: Some(120.0) });
+        assert!(swung > 50.0, "{swung}");
+        assert!(parse_mods("").is_empty());
+        assert!(parse_mods("{").is_empty());
+        assert!(parse_mods(&"[".repeat(40_000)).is_empty());
+        let links = vec![TdLink::new(1, 2)];
+        let bad = mods_from_value(&serde_json::json!([{"id": 1, "kind": "lfo", "link": 1, "param": "nope"}]), &links).unwrap_err();
+        assert_eq!(bad, "that parameter cannot be modulated");
+        let ok = mods_from_value(&serde_json::json!([{"id": 1, "kind": "envelope", "link": 1, "param": "td.blur.size", "attackMs": 12.0}]), &links).unwrap();
+        assert_eq!(ok[0].attack_ms, 12.0);
+        assert_eq!(ok[0].note, ENVELOPE_NOTE);
+        assert!(mods_from_value(&serde_json::json!("nope"), &links).is_err());
     }
 }

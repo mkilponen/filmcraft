@@ -165,6 +165,7 @@ struct ChainEdit {
     sources: Vec<filmcraft_project::effect::TdSource>,
     grid: filmcraft_project::effect::TdGrid,
     values: Vec<(String, ParamValue)>,
+    mods: Vec<filmcraft_project::effect::TdMod>,
     host: Option<String>,
     port: Option<f64>,
 }
@@ -229,6 +230,7 @@ fn write_chain(item: &mut filmcraft_project::TrackItem, def: &filmcraft_project:
     }
     put_text(e, filmcraft_project::effect::SOURCES, filmcraft_project::effect::sources_json(&edit.sources));
     put_text(e, filmcraft_project::effect::GRID, filmcraft_project::effect::grid_json(&edit.grid));
+    put_text(e, filmcraft_project::effect::MODS, filmcraft_project::effect::mods_json(&edit.mods));
     if let Some(host) = &edit.host
         && let Some(param) = e.param_mut("host")
     {
@@ -307,7 +309,11 @@ fn read_chain(p: &Value) -> Result<ChainEdit> {
     }
     let sources = read_sources(p, &links)?;
     let cables = read_cables(p, &links, &sources)?;
-    Ok(ChainEdit { links, cables, sources, grid: read_grid(p), values, host: read_host(p)?, port: read_port(p)? })
+    let mods = match p.get("mods") {
+        None => Vec::new(),
+        Some(v) => filmcraft_project::effect::mods_from_value(v, &links).map_err(|e| bad("clip.touchDesigner", e))?,
+    };
+    Ok(ChainEdit { links, cables, sources, grid: read_grid(p), values, mods, host: read_host(p)?, port: read_port(p)? })
 }
 
 fn cell_at(item: &Value, key: &str, max: u16) -> u16 {
@@ -560,6 +566,44 @@ mod tests {
         assert!(touchdesigner(&s, clip).is_none());
         s.execute("edit.undo", json!({})).unwrap();
         assert!(touchdesigner(&s, clip).is_some());
+    }
+
+    #[test]
+    fn a_modulator_is_stored_and_a_bad_target_is_refused() {
+        let (mut s, clip) = demo();
+        let body = json!({
+            "links": [{"id": 1, "module": 2, "params": {"td.blur.size": 40.0, "td.blur.extend": 0}}],
+            "mods": [{
+                "id": 1,
+                "kind": "envelope",
+                "link": 1,
+                "param": "td.blur.size",
+                "depth": 80.0,
+                "note": 4,
+                "attackMs": 20.0,
+                "decayMs": 40.0,
+                "sustain": 50.0,
+                "releaseMs": 30.0
+            }]
+        });
+        s.execute("clip.touchDesigner", body).unwrap();
+        let mods = filmcraft_project::effect::mods_of(touchdesigner(&s, clip).unwrap());
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].kind, filmcraft_project::effect::TdModKind::Envelope);
+        assert_eq!(mods[0].param, "td.blur.size");
+        assert_eq!(mods[0].attack_ms, 20.0);
+        assert_eq!(mods[0].note, 4);
+        let err = s
+            .execute("clip.touchDesigner", json!({"links":[{"id":1,"module":2}],"mods":[{"id":1,"kind":"lfo","link":9,"param":"td.blur.size"}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("module"), "{err}");
+        let err = s
+            .execute("clip.touchDesigner", json!({"links":[{"id":1,"module":2}],"mods":[{"id":1,"kind":"lfo","link":1,"param":"td.blur.extend"}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("parameter"), "{err}");
+        assert_eq!(filmcraft_project::effect::mods_of(touchdesigner(&s, clip).unwrap()).len(), 1, "a refused edit leaves the stored modulator");
     }
 
     #[test]

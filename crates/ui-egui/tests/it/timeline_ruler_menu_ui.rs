@@ -180,7 +180,9 @@ fn right_clicking_the_ruler_opens_video_generator() {
     assert!(has(&mut d, "timelineVideoGenerator.previewThresholdBass"), "bass has a cut threshold");
     assert!(has(&mut d, "timelineVideoGenerator.previewThresholdMids"), "mids have a cut threshold");
     assert!(has(&mut d, "timelineVideoGenerator.previewThresholdTreble"), "treble has a cut threshold");
-    assert!(has(&mut d, "timelineVideoGenerator.previewRelease"), "a release sets how soon the next crossing counts");
+    assert!(has(&mut d, "timelineVideoGenerator.previewReleaseBass"), "bass has its own release");
+    assert!(has(&mut d, "timelineVideoGenerator.previewReleaseMids"), "mids have their own release");
+    assert!(has(&mut d, "timelineVideoGenerator.previewReleaseTreble"), "treble has its own release");
     assert!(has(&mut d, "timelineVideoGenerator.previewClick"), "the guide click has a volume");
     assert!(has(&mut d, "timelineVideoGenerator.previewMusic"), "the song has a volume");
     assert!(!has(&mut d, "timelineVideoGenerator.audio"), "the song comes from the folder");

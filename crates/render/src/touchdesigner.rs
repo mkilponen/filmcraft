@@ -78,13 +78,28 @@ pub fn cook_local(src: &[u8], w: usize, h: usize, e: &EffectInstance) -> Option<
 /// [`cook_local`] with the pictures plugged into video-input modules.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn cook_local_with(src: &[u8], w: usize, h: usize, e: &EffectInstance, pictures: &[CookPicture<'_>]) -> Option<Vec<u8>> {
+    cook_local_timed(src, w, h, e, pictures, filmcraft_time::Tick::ZERO, None)
+}
+
+/// [`cook_local_with`] at a timeline tick. `bpm` is the sequence tempo. Without one, LFOs and
+/// envelopes leave each slider where it was set.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cook_local_timed(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    e: &EffectInstance,
+    pictures: &[CookPicture<'_>],
+    tick: filmcraft_time::Tick,
+    bpm: Option<f64>,
+) -> Option<Vec<u8>> {
     let (_, _, n) = frame_bytes(w, h)?;
     if src.len() != n {
         return None;
     }
     let chain = filmcraft_project::effect::chain_of(e);
     if chain.is_empty() {
-        return cook_one(src, w, h, e, effects::choice(e, "process"), None, None);
+        return cook_one(LocalIn { src, extra: None, effect: e, module: effects::choice(e, "process"), link: None, clock: Clock { tick, bpm } }, w, h);
     }
     let sources = filmcraft_project::effect::sources_of(e);
     let stored = filmcraft_project::effect::cables_of(e);
@@ -99,7 +114,7 @@ pub fn cook_local_with(src: &[u8], w: usize, h: usize, e: &EffectInstance, pictu
         let input = picture(&cooked, src, from)?;
         let extra = second_picture(&cooked, src, pictures, &sources, &cables, id, (w, h));
         let module = chain.iter().find(|link| link.id == id)?.module;
-        let out = cook_one(&input, w, h, e, module, Some(id), extra.as_deref())?;
+        let out = cook_one(LocalIn { src: &input, extra: extra.as_deref(), effect: e, module, link: Some(id), clock: Clock { tick, bpm } }, w, h)?;
         cooked.insert(id, out);
     }
     let sink = filmcraft_project::effect::incoming(&cables, filmcraft_project::effect::OUT_PORT)?;
@@ -113,27 +128,60 @@ pub fn cook_local(src: &[u8], w: usize, h: usize, e: &EffectInstance) -> Option<
 
 #[cfg(target_arch = "wasm32")]
 pub fn cook_local_with(src: &[u8], w: usize, h: usize, e: &EffectInstance, pictures: &[CookPicture<'_>]) -> Option<Vec<u8>> {
-    let _ = (src, w, h, e, pictures);
+    cook_local_timed(src, w, h, e, pictures, filmcraft_time::Tick::ZERO, None)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn cook_local_timed(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    e: &EffectInstance,
+    pictures: &[CookPicture<'_>],
+    tick: filmcraft_time::Tick,
+    bpm: Option<f64>,
+) -> Option<Vec<u8>> {
+    let _ = (src, w, h, e, pictures, tick, bpm);
     None
 }
 
+#[derive(Clone, Copy)]
+struct Clock {
+    tick: filmcraft_time::Tick,
+    bpm: Option<f64>,
+}
+
+fn clock_from(cx: &FxCtx) -> Clock {
+    Clock { tick: cx.env.and_then(|env| env.timeline_tick()).unwrap_or(filmcraft_time::Tick::ZERO), bpm: cx.env.and_then(|env| env.tempo_bpm()) }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-fn cook_one(src: &[u8], w: usize, h: usize, e: &EffectInstance, module: u32, link: Option<u32>, extra: Option<&[u8]>) -> Option<Vec<u8>> {
-    let process = u8::try_from(module).ok()?;
-    let params = module_wire(e, process, filmcraft_time::Tick::ZERO, link);
-    crate::td_kernels::cook_inputs(process, w, h, src, &params, extra)
+struct LocalIn<'a> {
+    src: &'a [u8],
+    extra: Option<&'a [u8]>,
+    effect: &'a EffectInstance,
+    module: u32,
+    link: Option<u32>,
+    clock: Clock,
+}
+
+fn cook_one(job: LocalIn<'_>, w: usize, h: usize) -> Option<Vec<u8>> {
+    let process = u8::try_from(job.module).ok()?;
+    let params = module_wire(job.effect, process, filmcraft_time::Tick::ZERO, job.link, job.clock);
+    crate::td_kernels::cook_inputs(process, w, h, job.src, &params, job.extra)
 }
 
 struct SecondCook<'a> {
     effect: &'a EffectInstance,
     time: filmcraft_time::Tick,
+    clock: Clock,
     process: u8,
     id: u32,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn cook_second(job: SecondCook<'_>, w: usize, h: usize, input: &[u8], extra: Option<&[u8]>) -> Option<Vec<u8>> {
-    let params = module_wire(job.effect, job.process, job.time, Some(job.id));
+    let params = module_wire(job.effect, job.process, job.time, Some(job.id), job.clock);
     crate::td_kernels::cook_inputs(job.process, w, h, input, &params, extra)
 }
 
@@ -249,7 +297,9 @@ fn apply_cables(img: &mut Image, e: &EffectInstance, cx: &FxCtx, chain: &[filmcr
         let Some(link) = chain.iter().find(|link| link.id == id) else { return };
         let Ok(process) = u8::try_from(link.module) else { return };
         let out = if extra.is_some() {
-            let Some(out) = cook_second(SecondCook { effect: e, time: cx.t, process, id }, w, h, &input, extra.as_deref()) else { return };
+            let Some(out) = cook_second(SecondCook { effect: e, time: cx.t, clock: clock_from(cx), process, id }, w, h, &input, extra.as_deref()) else {
+                return;
+            };
             out
         } else {
             let Some(job) = Job::from_rgba(e, cx, process, id, w, h, &input) else { return };
@@ -291,7 +341,7 @@ impl Job {
         if rgba.len() != n {
             return None;
         }
-        let params = module_wire(e, process, cx.t, Some(link));
+        let params = module_wire(e, process, cx.t, Some(link), clock_from(cx));
         let amount = params.first().and_then(|v| u16::try_from((*v).clamp(0, 1000)).ok()).unwrap_or(0);
         Some(Self { addr, process, amount, params, w: u32::try_from(w).ok()?, h: u32::try_from(h).ok()?, rgba: rgba.to_vec() })
     }
@@ -303,7 +353,7 @@ impl Job {
         if img.px.len() != n {
             return None;
         }
-        let params = module_wire(e, process, cx.t, link);
+        let params = module_wire(e, process, cx.t, link, clock_from(cx));
         let amount = params.first().and_then(|v| u16::try_from((*v).clamp(0, 1000)).ok()).unwrap_or(0);
         Some(Self { addr, process, amount, params, w: u32::try_from(w).ok()?, h: u32::try_from(h).ok()?, rgba: img.to_rgba8() })
     }
@@ -330,9 +380,11 @@ fn endpoint(host: &str, port: f64) -> Option<SocketAddr> {
 /// The first float is mapped from its slider onto `0..=1000`, which is the strength the cooks
 /// already used. Later floats are the slider value times 10. Choices and booleans are sent as
 /// themselves. A colour is `red<<16 | green<<8 | blue`.
-fn module_wire(e: &EffectInstance, process: u8, t: filmcraft_time::Tick, link: Option<u32>) -> Vec<i32> {
+fn module_wire(e: &EffectInstance, process: u8, t: filmcraft_time::Tick, link: Option<u32>, clock: Clock) -> Vec<i32> {
     let Some(name) = filmcraft_project::effect::PROCESSES.get(usize::from(process)) else { return Vec::new() };
     let Some(def) = e.def() else { return Vec::new() };
+    let chain = filmcraft_project::effect::chain_of(e);
+    let mods = filmcraft_project::effect::sanitize_mods(&chain, &filmcraft_project::effect::mods_of(e));
     let mut out = Vec::new();
     let mut primary = true;
     for pd in def.params.iter().filter(|p| p.group == Some(name)) {
@@ -343,22 +395,32 @@ fn module_wire(e: &EffectInstance, process: u8, t: filmcraft_time::Tick, link: O
             Some(id) => filmcraft_project::effect::link_key(id, pd.id),
             None => pd.id.to_string(),
         };
-        out.push(wire_value(e, pd, &key, primary, link.is_none(), t));
+        let wired = Wired { primary, legacy: link.is_none(), t, link, mods: &mods, clock };
+        out.push(wire_value(e, pd, &key, &wired));
         primary = false;
     }
     out
 }
 
-fn wire_value(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, primary: bool, legacy: bool, t: filmcraft_time::Tick) -> i32 {
+struct Wired<'a> {
+    primary: bool,
+    legacy: bool,
+    t: filmcraft_time::Tick,
+    link: Option<u32>,
+    mods: &'a [filmcraft_project::effect::TdMod],
+    clock: Clock,
+}
+
+fn wire_value(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, w: &Wired<'_>) -> i32 {
     use filmcraft_project::ParamKind;
     match pd.kind {
         ParamKind::Float { min, max, .. } => {
-            let v = stored_float(e, pd, key, primary, legacy, t);
+            let v = stored_float(e, pd, key, w);
             if !v.is_finite() {
                 return 0;
             }
             let v = if min <= max { v.clamp(min, max) } else { v };
-            if primary {
+            if w.primary {
                 let span = max - min;
                 if span <= f64::EPSILON {
                     return 0;
@@ -368,10 +430,10 @@ fn wire_value(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, p
                 (v * 10.0).round() as i32
             }
         }
-        ParamKind::Choice(_) => i32::try_from(stored_choice(e, pd, key, t)).unwrap_or(0),
-        ParamKind::Bool => i32::from(stored_bool(e, pd, key, t)),
+        ParamKind::Choice(_) => i32::try_from(stored_choice(e, pd, key, w.t)).unwrap_or(0),
+        ParamKind::Bool => i32::from(stored_bool(e, pd, key, w.t)),
         ParamKind::Color => {
-            let c = stored_color(e, pd, key, t);
+            let c = stored_color(e, pd, key, w.t);
             let byte = |x: f32| i32::from((x.clamp(0.0, 1.0) * 255.0).round() as u8);
             (byte(c[0]) << 16) | (byte(c[1]) << 8) | byte(c[2])
         }
@@ -381,14 +443,23 @@ fn wire_value(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, p
 
 /// A link reads `td.l{id}.{param}` and, when that key is absent, the definition default.
 /// The older single-process effect reads the unscoped key, and its main slider still accepts `amount`.
-fn stored_float(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, primary: bool, legacy: bool, t: filmcraft_time::Tick) -> f64 {
-    if e.params.contains_key(key) {
-        return e.f64_at(key, t);
-    }
-    if legacy && primary && e.params.contains_key("amount") {
-        return e.f64_at("amount", t);
-    }
-    pd.default.as_f64().unwrap_or(0.0)
+fn stored_float(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, w: &Wired<'_>) -> f64 {
+    let base = if e.params.contains_key(key) {
+        e.f64_at(key, w.t)
+    } else if w.legacy && w.primary && e.params.contains_key("amount") {
+        e.f64_at("amount", w.t)
+    } else {
+        pd.default.as_f64().unwrap_or(0.0)
+    };
+    let Some(id) = w.link else { return base };
+    let filmcraft_project::ParamKind::Float { min, max, .. } = pd.kind else { return base };
+    filmcraft_project::effect::modulate(
+        base,
+        min,
+        max,
+        w.mods,
+        filmcraft_project::effect::ModAt { link: id, param: pd.id, tick: w.clock.tick, bpm: w.clock.bpm },
+    )
 }
 
 fn stored_choice(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, t: filmcraft_time::Tick) -> u32 {
@@ -888,7 +959,7 @@ mod tests {
     #[test]
     fn the_default_distortion_slider_is_the_old_amount() {
         let e = find_effect("touchdesigner").unwrap().instance();
-        assert_eq!(module_wire(&e, 0, Tick::ZERO, None), vec![400]);
+        assert_eq!(module_wire(&e, 0, Tick::ZERO, None, Clock { tick: Tick::ZERO, bpm: None }), vec![400]);
     }
 
     #[test]
@@ -945,6 +1016,22 @@ mod tests {
         assert_ne!(both, reversed);
         e.params.get_mut("td.cables").unwrap().value = ParamValue::Text(cables_json(&[TdCable::wire(CLIP_PORT, OUT_PORT)]));
         assert_eq!(cook_local(&src, 8, 8, &e).unwrap(), src);
+    }
+
+    #[test]
+    fn an_envelope_follows_tempo_into_the_cook() {
+        use filmcraft_project::effect::{ENVELOPE_NOTE, TdMod, mods_json};
+        let mut e = find_effect("touchdesigner").unwrap().instance();
+        e.params.get_mut("td.chain").unwrap().value = ParamValue::Text(r#"[{"id":1,"module":8}]"#.into());
+        e.params.insert(filmcraft_project::effect::link_key(1, "td.mono.amount"), filmcraft_project::Param::new(ParamValue::Float(100.0)));
+        let env = TdMod { attack_ms: 2_000.0, decay_ms: 0.0, sustain: 100.0, release_ms: 0.0, note: ENVELOPE_NOTE, ..TdMod::envelope(1, 1, "td.mono.amount") };
+        e.params.get_mut("td.mods").unwrap().value = ParamValue::Text(mods_json(&[env]));
+        let src = red_column().to_rgba8();
+        let start = cook_local_timed(&src, 8, 8, &e, &[], Tick::ZERO, Some(120.0)).unwrap();
+        let peak = cook_local_timed(&src, 8, 8, &e, &[], Tick::from_seconds_f64(1.9), Some(120.0)).unwrap();
+        assert_ne!(start, peak, "the envelope opens across the bar");
+        let held = cook_local_timed(&src, 8, 8, &e, &[], Tick::from_seconds_f64(1.9), None).unwrap();
+        assert_eq!(held, cook_local(&src, 8, 8, &e).unwrap(), "without a tempo the slider is left alone");
     }
 
     fn red_column() -> Image {

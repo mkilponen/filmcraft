@@ -49,7 +49,7 @@ use filmcraft_time::{Tick, TimeDisplay, format_time};
 
 pub use blend::Blend;
 pub use image::Image;
-pub use touchdesigner::{CookPicture, cook_local, cook_local_with};
+pub use touchdesigner::{CookPicture, cook_local, cook_local_timed, cook_local_with};
 
 /// Resolves project items to media sources (the engine owns the media pool).
 pub trait SourceProvider: Sync {

@@ -497,9 +497,15 @@ pub struct UiState {
     /// 0–100. A rising treble column that crosses this line is a cut.
     #[serde(default = "half_percent")]
     pub preview_threshold_treble: f32,
-    /// Milliseconds before the same band may register another rising crossing. 10–2000.
+    /// Milliseconds before bass may register another rising crossing. 10–2000.
     #[serde(default = "release_ms")]
-    pub preview_release_ms: f32,
+    pub preview_release_bass: f32,
+    /// Milliseconds before mids may register another rising crossing. 10–2000.
+    #[serde(default = "release_ms")]
+    pub preview_release_mids: f32,
+    /// Milliseconds before treble may register another rising crossing. 10–2000.
+    #[serde(default = "release_ms")]
+    pub preview_release_treble: f32,
     /// 0–100. Volume of the guide click while the song preview plays.
     #[serde(default = "full_percent")]
     pub preview_click_volume: f32,
@@ -1102,7 +1108,9 @@ impl Default for UiState {
             preview_threshold_bass: half_percent(),
             preview_threshold_mids: half_percent(),
             preview_threshold_treble: half_percent(),
-            preview_release_ms: release_ms(),
+            preview_release_bass: release_ms(),
+            preview_release_mids: release_ms(),
+            preview_release_treble: release_ms(),
             preview_click_volume: full_percent(),
             preview_music_volume: full_percent(),
             mode: Mode::Edit,
