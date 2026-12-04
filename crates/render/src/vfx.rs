@@ -72,6 +72,11 @@ pub trait FxEnv: Sync {
     fn source_size(&self) -> (u32, u32);
     /// Identity of the clip and its source range (cache key for analyses).
     fn clip_key(&self) -> u64;
+    /// Straight sRGB8 of an imported video at this clip's media time, fitted to `w`×`h`.
+    /// `None` when the host has no media, or the item is not an imported video.
+    fn imported_picture(&self, _item: u64, _w: usize, _h: usize) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// The environment of a track item being rendered by [`crate::item_layer`].
@@ -182,6 +187,20 @@ impl FxEnv for ItemEnv<'_> {
     }
     fn source_size(&self) -> (u32, u32) {
         crate::source_size(self.project, self.item.item).unwrap_or((self.seq.settings.width, self.seq.settings.height))
+    }
+    fn imported_picture(&self, item: u64, w: usize, h: usize) -> Option<Vec<u8>> {
+        crate::touchdesigner::frame_bytes(w, h)?;
+        let id = filmcraft_project::ItemId(item);
+        self.project.item(id)?.as_media()?.info.video.as_ref()?;
+        let src = self.sources.source(id)?;
+        let dur = self.project.item(id)?.duration();
+        let want = self.item.source_time_at(self.t);
+        let time = if dur.0 == 0 { Tick::ZERO } else { Tick(want.0.min(dur.0.saturating_sub(1))) };
+        let frame = src.video_frame(filmcraft_media::FrameRequest { time, scale: 1.0 }).ok()?;
+        let image = crate::colorman::decode(self.project, id, &frame, 1, &filmcraft_color::ColorPipeline::REC709);
+        let fitted = resize(image, w, h);
+        let bytes = fitted.to_rgba8();
+        if bytes.len() != w.saturating_mul(h).saturating_mul(4) { None } else { Some(bytes) }
     }
     fn clip_key(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;

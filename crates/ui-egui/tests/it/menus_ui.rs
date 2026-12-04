@@ -101,6 +101,7 @@ fn menu_items_toggles_and_help() {
     assert_eq!(find("help.systemCompatibilityReport")["path"], json!(["Help"]));
     assert_eq!(find("file.mediaProperties")["path"], json!(["File", "Get Media File Properties for"]));
     assert_eq!(find("clip.sceneEditDetection")["label"], "Scene Edit Detection…");
+    assert_eq!(find("clip.cutAndRender")["label"], "Cut 10s and Render…");
     // Dynamic Audio Waveforms toggles
     d.menu("view.dynamicAudioWaveforms");
     assert!(!d.app().ui.extras.dynamic_waveforms);

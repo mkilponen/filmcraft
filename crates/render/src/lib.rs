@@ -32,6 +32,8 @@ pub mod preview;
 pub mod remix;
 pub mod scene;
 mod stretch;
+#[cfg(not(target_arch = "wasm32"))]
+mod td_kernels;
 mod touchdesigner;
 pub mod track;
 pub mod transitions;
@@ -47,6 +49,7 @@ use filmcraft_time::{Tick, TimeDisplay, format_time};
 
 pub use blend::Blend;
 pub use image::Image;
+pub use touchdesigner::{CookPicture, cook_local, cook_local_with};
 
 /// Resolves project items to media sources (the engine owns the media pool).
 pub trait SourceProvider: Sync {

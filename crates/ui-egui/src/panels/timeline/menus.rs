@@ -55,8 +55,8 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
     ],
     &[("Label", "edit.label")],
     &[("Add Marker", "markers.add")],
-    &[("Speed/Duration…", "clip.speedDuration"), ("Scene Edit Detection…", "clip.sceneEditDetection")],
-    &[("TouchDesigner", "clip.touchDesigner")],
+    &[("Speed/Duration…", "clip.speedDuration"), ("Scene Edit Detection…", "clip.sceneEditDetection"), ("Cut 10s and Render…", "clip.cutAndRender")],
+    &[("TouchDesigner…", "clip.touchDesigner")],
     &[
         ("Frame Hold Options…", "clip.frameHoldOptions"),
         ("Add Frame Hold", "clip.frameHold"),
@@ -303,57 +303,6 @@ pub(super) fn gap_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egu
     ui.separator();
     tempo_item(app, ctx, ui);
     video_generator_item(app, ctx, ui);
-}
-
-/// Clip ▸ TouchDesigner, and the same submenu on a clip: one entry per process. Picking one puts
-/// the TouchDesigner effect on the selected video clips and selects that process. The bridge
-/// starts on the next cook.
-pub(super) fn touchdesigner_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
-    let current = current_touchdesigner_process(app);
-    let enabled = selected_video_clip(app).is_some();
-    let mut run: Option<&str> = None;
-    ui.add_enabled_ui(enabled, |ui| {
-        let label = crate::i18n::t("TouchDesigner");
-        let r = ui.menu_button(label, |ui| {
-            for (i, cmd) in ["clip.touchDesigner.distortion", "clip.touchDesigner.rgbSplit"].into_iter().enumerate() {
-                let Some(name) = filmcraft_project::effect::PROCESSES.get(i).copied() else { continue };
-                let name = crate::i18n::t(name);
-                let text = if current == Some(i as u32) { format!("✓ {name}") } else { name.to_string() };
-                let button = ui.add_enabled(app.session.is_enabled(cmd), egui::Button::new(&text));
-                app.auto.add(&format!("timeline.clipMenu.{cmd}"), button.rect, name);
-                if button.clicked() {
-                    run = Some(cmd);
-                }
-            }
-        });
-        app.auto.add_response("timeline.clipMenu.clip.touchDesigner", &r.response, label);
-    });
-    if let Some(cmd) = run {
-        if let Err(e) = app.session.execute(cmd, serde_json::json!({})) {
-            app.ui.status = e.to_string();
-        }
-        ui.close();
-    }
-}
-
-fn selected_video_clip(app: &FilmcraftApp) -> Option<ClipId> {
-    let seq = app.session.active_sequence()?;
-    app.session
-        .state
-        .selection
-        .iter()
-        .copied()
-        .find(|c| seq.find_item(*c).is_some_and(|(t, _)| seq.track(t).is_some_and(|tr| tr.kind == filmcraft_project::TrackKind::Video)))
-}
-
-fn current_touchdesigner_process(app: &FilmcraftApp) -> Option<u32> {
-    let seq = app.session.active_sequence()?;
-    let (_, it) = seq.find_item(selected_video_clip(app)?)?;
-    let e = it.effects.iter().find(|e| e.effect == "touchdesigner" && e.enabled)?;
-    match e.param("process").map(|p| &p.value) {
-        Some(filmcraft_project::ParamValue::Choice(n)) => Some(*n),
-        _ => None,
-    }
 }
 
 /// The clip menu's Multi-Camera submenu: Enable, Flatten, and the cameras of the selected nested

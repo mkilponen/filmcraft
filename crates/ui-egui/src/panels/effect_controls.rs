@@ -355,24 +355,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 if crate::panels::audio_fx_editor::has_editor(&e.effect) {
                     custom_setup_row(app, bui, body, &lane, clip, idx, &e.effect);
                 }
-                for pd in &def.params {
-                    let mut rows = |bui: &mut egui::Ui| {
-                        param_row(app, bui, body, clip, idx, e, None, pd, mt_now, &mut actions, &lane, &lx, it, &mut keys);
-                        if app.ui.expanded_fx.contains(&graph_key(clip, idx, pd.id))
-                            && let Some(param) = e.params.get(pd.id)
-                            && param.is_animated()
-                            && graphable(&param.value)
-                        {
-                            graph_rows(app, bui, body, clip, idx, None, pd, param, &lane, it, &mut actions);
-                        }
-                    };
-                    // Scale Width while Uniform Scale is on: greyed out, neither its value nor its
-                    // graphs dragged or typed (#4381). Only that row gets a scope: an empty one
-                    // (a parameter the instance lacks) would still add a row gap.
-                    if ignored_by_uniform_scale(it, e, pd.id, mt_now) {
-                        bui.add_enabled_ui(false, rows);
-                    } else {
-                        rows(bui);
+                if e.effect == "touchdesigner" {
+                    touchdesigner_summary(app, bui, e);
+                } else {
+                    for pd in &def.params {
+                        effect_param_rows(app, bui, body, clip, idx, e, pd, mt_now, &mut actions, &lane, &lx, it, &mut keys);
                     }
                 }
                 if crate::panels::masks::maskable(e) {
@@ -626,6 +613,62 @@ fn ignored_by_uniform_scale(it: &TrackItem, e: &EffectInstance, param: &str, mt:
         return value.and_then(|v| v.as_bool()).unwrap_or(false);
     }
     uniform.and_then(|p| p.value.as_bool()).unwrap_or(e.effect == "motion")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effect_param_rows(
+    app: &mut FilmcraftApp,
+    bui: &mut egui::Ui,
+    body: Rect,
+    clip: ClipId,
+    idx: usize,
+    e: &EffectInstance,
+    pd: &filmcraft_project::ParamDef,
+    mt_now: Tick,
+    actions: &mut Vec<(String, Value)>,
+    lane: &Rect,
+    lx: &dyn Fn(Tick) -> f32,
+    it: &TrackItem,
+    keys: &mut Interaction,
+) {
+    let mut rows = |bui: &mut egui::Ui| {
+        param_row(app, bui, body, clip, idx, e, None, pd, mt_now, actions, lane, lx, it, keys);
+        if app.ui.expanded_fx.contains(&graph_key(clip, idx, pd.id))
+            && let Some(param) = e.params.get(pd.id)
+            && param.is_animated()
+            && graphable(&param.value)
+        {
+            graph_rows(app, bui, body, clip, idx, None, pd, param, lane, it, actions);
+        }
+    };
+    // Scale Width while Uniform Scale is on: greyed out, neither its value nor its
+    // graphs dragged or typed (#4381). Only that row gets a scope: an empty one
+    // (a parameter the instance lacks) would still add a row gap.
+    if ignored_by_uniform_scale(it, e, pd.id, mt_now) {
+        bui.add_enabled_ui(false, rows);
+    } else {
+        rows(bui);
+    }
+}
+
+/// The chain, and the button that opens the editor. Parameters live in that editor.
+fn touchdesigner_summary(app: &mut FilmcraftApp, ui: &mut egui::Ui, e: &EffectInstance) {
+    ui.horizontal(|ui| {
+        ui.label(crate::panels::touchdesigner::summary(e));
+        let button = ui.button(tl!("Edit chain…"));
+        if button.clicked()
+            && let Err(err) = crate::panels::touchdesigner::open(app)
+        {
+            app.ui.status = err;
+        }
+    });
+}
+
+/// Properties: the same chain summary as Effect Controls.
+fn touchdesigner_properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, e: &EffectInstance) {
+    ui.add_space(4.0);
+    touchdesigner_summary(app, ui, e);
+    ui.add_space(4.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1151,6 +1194,12 @@ pub fn properties_panel(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let eff_idx = |id: &str| it.effects.iter().position(|e| e.effect == id);
         let val = |eid: &str, p: &str| it.effect(eid).and_then(|e| e.param(p)).map(|p| p.value_at(mt));
         if kind == TrackKind::Video {
+            if let Some(idx) = eff_idx("touchdesigner")
+                && section(bui, app, "TouchDesigner", Some((idx, clip.0)), &mut actions)
+                && let Some(e) = it.effects.get(idx)
+            {
+                touchdesigner_properties(app, bui, e);
+            }
             if section(bui, app, "Transform", eff_idx("motion").map(|i| (i, clip.0)), &mut actions) {
                 for (label, p, unit, speed, range) in [
                     (tl!("Position"), "position", "", 1.0, (-100_000.0, 100_000.0)),

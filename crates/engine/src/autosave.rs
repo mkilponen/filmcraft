@@ -182,6 +182,8 @@ pub struct Preferences {
     pub project_panel: crate::project_panel::ProjectPanelPrefs,
     /// Media Browser: Favorites, recent directories, file types, view, columns.
     pub media_browser: crate::media_browser::MediaBrowserPrefs,
+    /// TouchDesigner dialog: named chains the user saved, shared across projects.
+    pub touchdesigner: TouchDesignerPrefs,
 }
 
 impl Default for Preferences {
@@ -209,8 +211,17 @@ impl Default for Preferences {
             voice_over: Default::default(),
             project_panel: Default::default(),
             media_browser: Default::default(),
+            touchdesigner: Default::default(),
         }
     }
+}
+
+/// TouchDesigner setups saved from the chain dialog. The chain is the modules, cables and video
+/// inputs. It does not remember which clip was open.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TouchDesignerPrefs {
+    pub setups: Vec<filmcraft_project::effect::TdSetup>,
 }
 
 /// View ▸ Guide Templates: guide sets saved from the Program Monitor.

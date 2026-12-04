@@ -1,29 +1,31 @@
 //! Clip frames in, TouchDesigner frames out.
 //!
 //! FilmCraft does not embed TouchEngine (Derivative's Shared Use License is outside the
-//! dependency allowlist, and the SDK is a C library). A clip's TouchDesigner effect picks a
-//! process and an amount. Each cook sends one straight sRGB8 picture to a TCP server and, when
-//! the reply is a same-size picture, replaces the working image. Anything else — bridge down,
-//! bad reply, picture larger than 1080p — leaves the picture unchanged.
+//! dependency allowlist, and the SDK is a C library). A clip's TouchDesigner effect cooks an
+//! ordered chain of modules. Each module sends one straight sRGB8 picture to a TCP server and,
+//! when the reply is a same-size picture, that picture is the input of the next module. Anything
+//! else — bridge down, bad reply, picture larger than 1080p — stops the chain there.
 //!
 //! The first cook aimed at `127.0.0.1:47321` starts that listener inside FilmCraft. Clip ▸
-//! TouchDesigner ▸ Distortion (and the same submenu on a clip) puts the effect on the selected
-//! clips; playback then cooks with no separate setup. A TouchDesigner script that already owns
+//! TouchDesigner… opens the chain editor. A TouchDesigner script that already owns
 //! the port (`docs/touchdesigner/filmcraft_bridge.py`) is used instead of the built-in listener.
 //! The host must be an IP address; names are not resolved, so a project file cannot stall a cook
 //! on DNS.
 //!
 //! Wire header, 20 bytes, little-endian:
 //! magic `FCTD`, version `1`, kind (`1` request, `2` response), process id, status (`0` ok),
-//! amount `0..=1000` (the Amount slider times 10), two reserved bytes, width `u32`, height `u32`,
-//! then `width * height * 4` straight RGBA8 bytes. A non-zero status has no body.
+//! amount `0..=1000`, parameter count `u16` (0 means cook from `amount` alone), width `u32`,
+//! height `u32`, then `width * height * 4` straight RGBA8 bytes, then that many little-endian
+//! `i32` parameters. A non-zero status has no body. The first parameter is the module's main
+//! slider mapped onto `0..=1000`; it is also stored in `amount` so an older listener still cooks.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use filmcraft_project::EffectInstance;
+use filmcraft_project::{EffectInstance, ParamValue};
 
 use crate::effects::{self, FxCtx};
 use crate::image::Image;
@@ -50,21 +52,228 @@ struct Header {
     process: u8,
     status: u8,
     amount: u16,
+    /// How many i32 module parameters follow the picture. Zero keeps the original amount-only cook.
+    nparams: u16,
     w: u32,
     h: u32,
 }
 
-/// Apply the TouchDesigner effect. A missing bridge does not change `img`.
+/// One imported picture a video-input module can feed into a second connector.
+pub struct CookPicture<'a> {
+    pub node: u32,
+    pub w: usize,
+    pub h: usize,
+    pub rgba: &'a [u8],
+}
+
+/// Cook `src` with the built-in kernels. The chain editor's preview uses this so a looping
+/// picture does not open a TCP connection on the UI thread. The bytes are straight sRGB8, the
+/// same picture the built-in listener would return. `None` means the cook did not finish; the
+/// caller keeps the source. An empty cook order is the clip plugged into Out.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cook_local(src: &[u8], w: usize, h: usize, e: &EffectInstance) -> Option<Vec<u8>> {
+    cook_local_with(src, w, h, e, &[])
+}
+
+/// [`cook_local`] with the pictures plugged into video-input modules.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cook_local_with(src: &[u8], w: usize, h: usize, e: &EffectInstance, pictures: &[CookPicture<'_>]) -> Option<Vec<u8>> {
+    let (_, _, n) = frame_bytes(w, h)?;
+    if src.len() != n {
+        return None;
+    }
+    let chain = filmcraft_project::effect::chain_of(e);
+    if chain.is_empty() {
+        return cook_one(src, w, h, e, effects::choice(e, "process"), None, None);
+    }
+    let sources = filmcraft_project::effect::sources_of(e);
+    let stored = filmcraft_project::effect::cables_of(e);
+    let cables = filmcraft_project::effect::active_cables(&chain, &sources, stored.as_deref());
+    let order = filmcraft_project::effect::cook_order(&chain, &cables)?;
+    if order.is_empty() {
+        return Some(src.to_vec());
+    }
+    let mut cooked: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    for id in order {
+        let from = filmcraft_project::effect::incoming_at(&cables, id, 0).unwrap_or(filmcraft_project::effect::CLIP_PORT);
+        let input = picture(&cooked, src, from)?;
+        let extra = second_picture(&cooked, src, pictures, &sources, &cables, id, (w, h));
+        let module = chain.iter().find(|link| link.id == id)?.module;
+        let out = cook_one(&input, w, h, e, module, Some(id), extra.as_deref())?;
+        cooked.insert(id, out);
+    }
+    let sink = filmcraft_project::effect::incoming(&cables, filmcraft_project::effect::OUT_PORT)?;
+    if sink == filmcraft_project::effect::CLIP_PORT { Some(src.to_vec()) } else { cooked.remove(&sink) }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn cook_local(src: &[u8], w: usize, h: usize, e: &EffectInstance) -> Option<Vec<u8>> {
+    cook_local_with(src, w, h, e, &[])
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn cook_local_with(src: &[u8], w: usize, h: usize, e: &EffectInstance, pictures: &[CookPicture<'_>]) -> Option<Vec<u8>> {
+    let _ = (src, w, h, e, pictures);
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cook_one(src: &[u8], w: usize, h: usize, e: &EffectInstance, module: u32, link: Option<u32>, extra: Option<&[u8]>) -> Option<Vec<u8>> {
+    let process = u8::try_from(module).ok()?;
+    let params = module_wire(e, process, filmcraft_time::Tick::ZERO, link);
+    crate::td_kernels::cook_inputs(process, w, h, src, &params, extra)
+}
+
+struct SecondCook<'a> {
+    effect: &'a EffectInstance,
+    time: filmcraft_time::Tick,
+    process: u8,
+    id: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cook_second(job: SecondCook<'_>, w: usize, h: usize, input: &[u8], extra: Option<&[u8]>) -> Option<Vec<u8>> {
+    let params = module_wire(job.effect, job.process, job.time, Some(job.id));
+    crate::td_kernels::cook_inputs(job.process, w, h, input, &params, extra)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cook_second(job: SecondCook<'_>, w: usize, h: usize, input: &[u8], extra: Option<&[u8]>) -> Option<Vec<u8>> {
+    let _ = (job, w, h, input, extra);
+    None
+}
+
+fn second_applied(
+    cooked: &BTreeMap<u32, Vec<u8>>,
+    original: &[u8],
+    sources: &[filmcraft_project::effect::TdSource],
+    cables: &[filmcraft_project::effect::TdCable],
+    id: u32,
+    size: (usize, usize),
+    cx: &FxCtx,
+) -> Option<Vec<u8>> {
+    let from = filmcraft_project::effect::incoming_at(cables, id, 1)?;
+    if from == filmcraft_project::effect::CLIP_PORT || cooked.contains_key(&from) {
+        return picture(cooked, original, from);
+    }
+    let source = sources.iter().find(|source| source.id == from)?;
+    if source.item == 0 {
+        return None;
+    }
+    cx.env?.imported_picture(source.item, size.0, size.1)
+}
+
+fn picture(cooked: &BTreeMap<u32, Vec<u8>>, original: &[u8], from: u32) -> Option<Vec<u8>> {
+    if from == filmcraft_project::effect::CLIP_PORT { Some(original.to_vec()) } else { cooked.get(&from).cloned() }
+}
+
+fn second_picture(
+    cooked: &BTreeMap<u32, Vec<u8>>,
+    original: &[u8],
+    pictures: &[CookPicture<'_>],
+    sources: &[filmcraft_project::effect::TdSource],
+    cables: &[filmcraft_project::effect::TdCable],
+    id: u32,
+    size: (usize, usize),
+) -> Option<Vec<u8>> {
+    let from = filmcraft_project::effect::incoming_at(cables, id, 1)?;
+    if from == filmcraft_project::effect::CLIP_PORT || cooked.contains_key(&from) {
+        return picture(cooked, original, from);
+    }
+    let source = sources.iter().find(|source| source.id == from)?;
+    if source.item == 0 {
+        return None;
+    }
+    let picture = pictures.iter().find(|picture| picture.node == source.id)?;
+    fit_rgba(picture.rgba, picture.w, picture.h, size.0, size.1)
+}
+
+fn fit_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Option<Vec<u8>> {
+    let (_, _, n) = frame_bytes(dw, dh)?;
+    let sn = sw.checked_mul(sh)?.checked_mul(4)?;
+    if src.len() != sn {
+        return None;
+    }
+    if dw == sw && dh == sh {
+        return Some(src.to_vec());
+    }
+    let mut out = vec![0u8; n];
+    for y in 0..dh {
+        let sy = y.saturating_mul(sh) / dh;
+        for x in 0..dw {
+            let sx = x.saturating_mul(sw) / dw;
+            let si = sy.saturating_mul(sw).saturating_add(sx).saturating_mul(4);
+            let di = y.saturating_mul(dw).saturating_add(x).saturating_mul(4);
+            let Some(px) = src.get(si..si.saturating_add(4)) else { continue };
+            let Some(dst) = out.get_mut(di..di.saturating_add(4)) else { continue };
+            dst.copy_from_slice(px);
+        }
+    }
+    Some(out)
+}
+
+/// Apply the TouchDesigner effect. Cables choose which output feeds which input. Out is the
+/// picture. A missing bridge leaves the picture unchanged.
 pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let Some(job) = Job::from_effect(img, e, cx) else { return };
-    let Some(rgba) = exchange(&job) else { return };
-    write_straight_srgb8(img, &rgba);
+    let chain = filmcraft_project::effect::chain_of(e);
+    if chain.is_empty() {
+        if let Some(job) = Job::from_effect(img, e, cx)
+            && let Some(rgba) = exchange(&job)
+        {
+            write_straight_srgb8(img, &rgba);
+        }
+        return;
+    }
+    let sources = filmcraft_project::effect::sources_of(e);
+    let stored = filmcraft_project::effect::cables_of(e);
+    let cables = filmcraft_project::effect::active_cables(&chain, &sources, stored.as_deref());
+    apply_cables(img, e, cx, &chain, &cables);
+}
+
+fn apply_cables(img: &mut Image, e: &EffectInstance, cx: &FxCtx, chain: &[filmcraft_project::effect::TdLink], cables: &[filmcraft_project::effect::TdCable]) {
+    let Some(order) = filmcraft_project::effect::cook_order(chain, cables) else { return };
+    if order.is_empty() {
+        return;
+    }
+    let Some((w, h, n)) = frame_bytes(img.w, img.h) else { return };
+    if img.px.len() != n {
+        return;
+    }
+    let sources = filmcraft_project::effect::sources_of(e);
+    let original = img.to_rgba8();
+    let mut cooked: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    for id in order {
+        let src = filmcraft_project::effect::incoming_at(cables, id, 0).unwrap_or(filmcraft_project::effect::CLIP_PORT);
+        let Some(input) = picture(&cooked, &original, src) else { return };
+        let extra = second_applied(&cooked, &original, &sources, cables, id, (w, h), cx);
+        let Some(link) = chain.iter().find(|link| link.id == id) else { return };
+        let Ok(process) = u8::try_from(link.module) else { return };
+        let out = if extra.is_some() {
+            let Some(out) = cook_second(SecondCook { effect: e, time: cx.t, process, id }, w, h, &input, extra.as_deref()) else { return };
+            out
+        } else {
+            let Some(job) = Job::from_rgba(e, cx, process, id, w, h, &input) else { return };
+            let Some(out) = exchange(&job) else { return };
+            if out.len() != n {
+                return;
+            }
+            out
+        };
+        cooked.insert(id, out);
+    }
+    let Some(sink) = filmcraft_project::effect::incoming(cables, filmcraft_project::effect::OUT_PORT) else { return };
+    if sink == filmcraft_project::effect::CLIP_PORT {
+        return;
+    }
+    let Some(px) = cooked.get(&sink) else { return };
+    write_straight_srgb8(img, px);
 }
 
 struct Job {
     addr: SocketAddr,
     process: u8,
     amount: u16,
+    params: Vec<i32>,
     w: u32,
     h: u32,
     rgba: Vec<u8>,
@@ -72,14 +281,31 @@ struct Job {
 
 impl Job {
     fn from_effect(img: &Image, e: &EffectInstance, cx: &FxCtx) -> Option<Self> {
+        let process = u8::try_from(effects::choice(e, "process")).unwrap_or(u8::MAX);
+        Self::build(img, e, cx, process, None)
+    }
+
+    fn from_rgba(e: &EffectInstance, cx: &FxCtx, process: u8, link: u32, w: usize, h: usize, rgba: &[u8]) -> Option<Self> {
+        let addr = endpoint(effects::text(e, "host"), e.f64_at("port", cx.t))?;
+        let (_, _, n) = frame_bytes(w, h)?;
+        if rgba.len() != n {
+            return None;
+        }
+        let params = module_wire(e, process, cx.t, Some(link));
+        let amount = params.first().and_then(|v| u16::try_from((*v).clamp(0, 1000)).ok()).unwrap_or(0);
+        Some(Self { addr, process, amount, params, w: u32::try_from(w).ok()?, h: u32::try_from(h).ok()?, rgba: rgba.to_vec() })
+    }
+
+    fn build(img: &Image, e: &EffectInstance, cx: &FxCtx, process: u8, link: Option<u32>) -> Option<Self> {
         let addr = endpoint(effects::text(e, "host"), e.f64_at("port", cx.t))?;
         let (w, h, n) = frame_bytes(img.w, img.h)?;
         // `n` counts both the f32 pixels and the RGBA8 bytes: four channels either way.
         if img.px.len() != n {
             return None;
         }
-        let process = u8::try_from(effects::choice(e, "process")).unwrap_or(u8::MAX);
-        Some(Self { addr, process, amount: amount_milli(e.f64_at("amount", cx.t)), w: u32::try_from(w).ok()?, h: u32::try_from(h).ok()?, rgba: img.to_rgba8() })
+        let params = module_wire(e, process, cx.t, link);
+        let amount = params.first().and_then(|v| u16::try_from((*v).clamp(0, 1000)).ok()).unwrap_or(0);
+        Some(Self { addr, process, amount, params, w: u32::try_from(w).ok()?, h: u32::try_from(h).ok()?, rgba: img.to_rgba8() })
     }
 }
 
@@ -99,7 +325,92 @@ fn endpoint(host: &str, port: f64) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port as u16))
 }
 
+/// The selected module's controls, in definition order.
+///
+/// The first float is mapped from its slider onto `0..=1000`, which is the strength the cooks
+/// already used. Later floats are the slider value times 10. Choices and booleans are sent as
+/// themselves. A colour is `red<<16 | green<<8 | blue`.
+fn module_wire(e: &EffectInstance, process: u8, t: filmcraft_time::Tick, link: Option<u32>) -> Vec<i32> {
+    let Some(name) = filmcraft_project::effect::PROCESSES.get(usize::from(process)) else { return Vec::new() };
+    let Some(def) = e.def() else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut primary = true;
+    for pd in def.params.iter().filter(|p| p.group == Some(name)) {
+        if out.len() >= 8 {
+            break;
+        }
+        let key = match link {
+            Some(id) => filmcraft_project::effect::link_key(id, pd.id),
+            None => pd.id.to_string(),
+        };
+        out.push(wire_value(e, pd, &key, primary, link.is_none(), t));
+        primary = false;
+    }
+    out
+}
+
+fn wire_value(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, primary: bool, legacy: bool, t: filmcraft_time::Tick) -> i32 {
+    use filmcraft_project::ParamKind;
+    match pd.kind {
+        ParamKind::Float { min, max, .. } => {
+            let v = stored_float(e, pd, key, primary, legacy, t);
+            if !v.is_finite() {
+                return 0;
+            }
+            let v = if min <= max { v.clamp(min, max) } else { v };
+            if primary {
+                let span = max - min;
+                if span <= f64::EPSILON {
+                    return 0;
+                }
+                (((v - min) / span).clamp(0.0, 1.0) * 1000.0).round() as i32
+            } else {
+                (v * 10.0).round() as i32
+            }
+        }
+        ParamKind::Choice(_) => i32::try_from(stored_choice(e, pd, key, t)).unwrap_or(0),
+        ParamKind::Bool => i32::from(stored_bool(e, pd, key, t)),
+        ParamKind::Color => {
+            let c = stored_color(e, pd, key, t);
+            let byte = |x: f32| i32::from((x.clamp(0.0, 1.0) * 255.0).round() as u8);
+            (byte(c[0]) << 16) | (byte(c[1]) << 8) | byte(c[2])
+        }
+        _ => 0,
+    }
+}
+
+/// A link reads `td.l{id}.{param}` and, when that key is absent, the definition default.
+/// The older single-process effect reads the unscoped key, and its main slider still accepts `amount`.
+fn stored_float(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, primary: bool, legacy: bool, t: filmcraft_time::Tick) -> f64 {
+    if e.params.contains_key(key) {
+        return e.f64_at(key, t);
+    }
+    if legacy && primary && e.params.contains_key("amount") {
+        return e.f64_at("amount", t);
+    }
+    pd.default.as_f64().unwrap_or(0.0)
+}
+
+fn stored_choice(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, t: filmcraft_time::Tick) -> u32 {
+    if let Some(ParamValue::Choice(c)) = e.param(key).map(|p| p.value_at(t)) {
+        return c;
+    }
+    match pd.default {
+        ParamValue::Choice(c) => c,
+        _ => 0,
+    }
+}
+
+fn stored_bool(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, t: filmcraft_time::Tick) -> bool {
+    e.param(key).and_then(|p| p.value_at(t).as_bool()).or_else(|| pd.default.as_bool()).unwrap_or(false)
+}
+
+fn stored_color(e: &EffectInstance, pd: &filmcraft_project::ParamDef, key: &str, t: filmcraft_time::Tick) -> [f32; 4] {
+    e.param(key).and_then(|p| p.value_at(t).as_color()).or_else(|| pd.default.as_color()).unwrap_or([0.0, 0.0, 0.0, 1.0])
+}
+
 /// Amount slider `0..=100` to the wire range `0..=1000`.
+#[cfg(test)]
 fn amount_milli(amount: f64) -> u16 {
     if !amount.is_finite() {
         return 0;
@@ -108,7 +419,7 @@ fn amount_milli(amount: f64) -> u16 {
 }
 
 /// `(width, height, byte count)` when the picture is small enough to send.
-fn frame_bytes(w: usize, h: usize) -> Option<(usize, usize, usize)> {
+pub(crate) fn frame_bytes(w: usize, h: usize) -> Option<(usize, usize, usize)> {
     let px = w.checked_mul(h)?;
     if px == 0 || px > MAX_PIXELS {
         return None;
@@ -206,22 +517,22 @@ fn serve(listener: std::net::TcpListener) {
 fn handle_connection(sock: &mut TcpStream) {
     let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
-    let Some((process, amount, w, h, src)) = read_request(sock) else { return };
-    match reference_rgba(process, amount, w as usize, h as usize, &src) {
+    let Some((process, amount, params, w, h, src)) = read_request(sock) else { return };
+    match reference_with(process, amount, &params, w as usize, h as usize, &src) {
         Some(out) => {
-            let hdr = encode_header(Header { kind: KIND_RESPONSE, process, status: STATUS_OK, amount, w, h });
+            let hdr = encode_header(Header { kind: KIND_RESPONSE, process, status: STATUS_OK, amount, nparams: 0, w, h });
             let _ = sock.write_all(&hdr);
             let _ = sock.write_all(&out);
         }
         None => {
-            let hdr = encode_header(Header { kind: KIND_RESPONSE, process, status: STATUS_REJECTED, amount, w, h });
+            let hdr = encode_header(Header { kind: KIND_RESPONSE, process, status: STATUS_REJECTED, amount, nparams: 0, w, h });
             let _ = sock.write_all(&hdr);
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_request(sock: &mut TcpStream) -> Option<(u8, u16, u32, u32, Vec<u8>)> {
+fn read_request(sock: &mut TcpStream) -> Option<(u8, u16, Vec<i32>, u32, u32, Vec<u8>)> {
     let mut hdr = [0u8; HEADER];
     sock.read_exact(&mut hdr).ok()?;
     let h = decode_header(&hdr)?;
@@ -233,7 +544,19 @@ fn read_request(sock: &mut TcpStream) -> Option<(u8, u16, u32, u32, Vec<u8>)> {
     body.try_reserve_exact(n).ok()?;
     body.resize(n, 0);
     sock.read_exact(&mut body).ok()?;
-    Some((h.process, h.amount, h.w, h.h, body))
+    let count = usize::from(h.nparams);
+    if count > 8 {
+        return None;
+    }
+    let mut params = Vec::new();
+    if count > 0 {
+        let mut raw = vec![0u8; count.saturating_mul(4)];
+        sock.read_exact(&mut raw).ok()?;
+        for chunk in raw.as_chunks::<4>().0 {
+            params.push(i32::from_le_bytes(*chunk));
+        }
+    }
+    Some((h.process, h.amount, params, h.w, h.h, body))
 }
 
 fn exchange_once(job: &Job) -> Option<Vec<u8>> {
@@ -244,9 +567,18 @@ fn exchange_once(job: &Job) -> Option<Vec<u8>> {
     stream.set_nodelay(true).ok()?;
     stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
-    let header = encode_header(Header { kind: KIND_REQUEST, process: job.process, status: STATUS_OK, amount: job.amount, w: job.w, h: job.h });
+    // One value already rides in `amount`. Extra values follow the picture. An older listener
+    // never reads those bytes, and closing with them still queued resets the connection, so
+    // they are sent only when the module has more than its main slider.
+    let nparams = if job.params.len() <= 1 { 0 } else { u16::try_from(job.params.len().min(8)).unwrap_or(0) };
+    let header = encode_header(Header { kind: KIND_REQUEST, process: job.process, status: STATUS_OK, amount: job.amount, nparams, w: job.w, h: job.h });
     stream.write_all(&header).ok()?;
     stream.write_all(&job.rgba).ok()?;
+    if nparams > 0 {
+        for value in job.params.iter().take(usize::from(nparams)) {
+            stream.write_all(&value.to_le_bytes()).ok()?;
+        }
+    }
     read_response(&mut stream, job.w, job.h)
 }
 
@@ -273,6 +605,7 @@ fn encode_header(h: Header) -> [u8; HEADER] {
     buf[6] = h.process;
     buf[7] = h.status;
     buf[8..10].copy_from_slice(&h.amount.to_le_bytes());
+    buf[10..12].copy_from_slice(&h.nparams.to_le_bytes());
     buf[12..16].copy_from_slice(&h.w.to_le_bytes());
     buf[16..20].copy_from_slice(&h.h.to_le_bytes());
     buf
@@ -287,6 +620,7 @@ fn decode_header(buf: &[u8]) -> Option<Header> {
         process: buf[6],
         status: buf[7],
         amount: u16::from_le_bytes([buf[8], buf[9]]),
+        nparams: u16::from_le_bytes([buf[10], buf[11]]),
         w: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
         h: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
     })
@@ -327,50 +661,29 @@ fn clear_down(addr: SocketAddr) {
 
 /// Integer processes shared with `docs/touchdesigner/filmcraft_bridge.py`.
 ///
-/// Distortion shifts each row by `± amount * width / 8000` pixels, the sign flipping every
-/// `max(height / 8, 1)` rows. RGB Split takes red from `x - shift`, blue from `x + shift`, and
-/// leaves green and alpha on `x`. `amount` is `0..=1000`. The built-in listener calls this.
-/// A TouchDesigner script that binds the port first is the processor instead.
+/// The process index is [`filmcraft_project::effect::PROCESSES`]. `amount` is `0..=1000`.
+/// The built-in listener calls this. A TouchDesigner script that binds the port first is the
+/// processor instead, and it has to implement the same indexes.
 #[cfg(not(target_arch = "wasm32"))]
 fn reference_rgba(process: u8, amount: u16, w: usize, h: usize, src: &[u8]) -> Option<Vec<u8>> {
     let (_, _, n) = frame_bytes(w, h)?;
     if src.len() != n {
         return None;
     }
-    let amp = i64::from(amount.min(1000)) * w as i64 / 8000;
-    let mut dst = vec![0u8; n];
-    match process {
-        0 => {
-            let half = (h / 8).max(1);
-            for y in 0..h {
-                let sign: i64 = if (y / half).is_multiple_of(2) { 1 } else { -1 };
-                let dx = sign * amp;
-                for x in 0..w {
-                    let sx = (x as i64 + dx).clamp(0, w as i64 - 1) as usize;
-                    let di = (y * w + x) * 4;
-                    let si = (y * w + sx) * 4;
-                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-                }
-            }
+    crate::td_kernels::cook(process, amount, w, h, src)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reference_with(process: u8, amount: u16, params: &[i32], w: usize, h: usize, src: &[u8]) -> Option<Vec<u8>> {
+    if params.is_empty() {
+        reference_rgba(process, amount, w, h, src)
+    } else {
+        let (_, _, n) = frame_bytes(w, h)?;
+        if src.len() != n {
+            return None;
         }
-        1 => {
-            let shift = amp.max(0);
-            for y in 0..h {
-                for x in 0..w {
-                    let xi = x as i64;
-                    let xr = (xi - shift).clamp(0, w as i64 - 1) as usize;
-                    let xb = (xi + shift).clamp(0, w as i64 - 1) as usize;
-                    let di = (y * w + x) * 4;
-                    dst[di] = src[(y * w + xr) * 4];
-                    dst[di + 1] = src[di + 1];
-                    dst[di + 2] = src[(y * w + xb) * 4 + 2];
-                    dst[di + 3] = src[di + 3];
-                }
-            }
-        }
-        _ => return None,
+        crate::td_kernels::cook_params(process, w, h, src, params)
     }
-    Some(dst)
 }
 
 #[cfg(test)]
@@ -404,7 +717,13 @@ mod tests {
         e.params.get_mut("host").unwrap().value = ParamValue::Text(addr.ip().to_string());
         e.params.get_mut("port").unwrap().value = ParamValue::Float(f64::from(addr.port()));
         e.params.get_mut("process").unwrap().value = ParamValue::Choice(process);
-        e.params.get_mut("amount").unwrap().value = ParamValue::Float(amount);
+        if let Some(id) = e.def().and_then(|d| {
+            let name = filmcraft_project::effect::PROCESSES.get(process as usize)?;
+            d.params.iter().find(|p| p.group == Some(*name)).map(|p| p.id)
+        }) && let Some(slot) = e.params.get_mut(id)
+        {
+            slot.value = ParamValue::Float(amount);
+        }
         e
     }
 
@@ -433,21 +752,12 @@ mod tests {
         out
     }
 
-    fn read_request(sock: &mut TcpStream) -> Option<(u8, u16, u32, u32, Vec<u8>)> {
-        let mut hdr = [0u8; HEADER];
-        sock.read_exact(&mut hdr).ok()?;
-        let h = decode_header(&hdr)?;
-        if h.kind != KIND_REQUEST {
-            return None;
-        }
-        let n = frame_bytes(h.w as usize, h.h as usize)?.2;
-        let mut body = vec![0u8; n];
-        sock.read_exact(&mut body).ok()?;
-        Some((h.process, h.amount, h.w, h.h, body))
+    fn read_request(sock: &mut TcpStream) -> Option<(u8, u16, Vec<i32>, u32, u32, Vec<u8>)> {
+        super::read_request(sock)
     }
 
     fn reply(sock: &mut TcpStream, process: u8, status: u8, amount: u16, w: u32, h: u32, body: Option<&[u8]>) {
-        let hdr = encode_header(Header { kind: KIND_RESPONSE, process, status, amount, w, h });
+        let hdr = encode_header(Header { kind: KIND_RESPONSE, process, status, amount, nparams: 0, w, h });
         let _ = sock.write_all(&hdr);
         if let Some(body) = body {
             let _ = sock.write_all(body);
@@ -467,8 +777,8 @@ mod tests {
                     Ok((mut sock, _)) => {
                         let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
-                        if let Some((process, amount, w, h, src)) = read_request(&mut sock) {
-                            match reference_rgba(process, amount, w as usize, h as usize, &src) {
+                        if let Some((process, amount, params, w, h, src)) = read_request(&mut sock) {
+                            match reference_with(process, amount, &params, w as usize, h as usize, &src) {
                                 Some(out) => reply(&mut sock, process, STATUS_OK, amount, w, h, Some(&out)),
                                 None => reply(&mut sock, process, STATUS_REJECTED, amount, w, h, None),
                             }
@@ -521,7 +831,7 @@ mod tests {
 
         let (addr, handle) = serve_reference(1);
         let mut rejected = src.clone();
-        apply(&mut rejected, &effect_at(addr, 9, 100.0), &cx());
+        apply(&mut rejected, &effect_at(addr, 255, 100.0), &cx());
         assert_eq!(rejected.px, src.px, "an unknown process is not a picture");
         handle.join().unwrap();
     }
@@ -538,7 +848,7 @@ mod tests {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
                         let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-                        if let Some((process, amount, w, h, _)) = read_request(&mut sock) {
+                        if let Some((process, amount, _, w, h, _)) = read_request(&mut sock) {
                             if n == 0 {
                                 reply(&mut sock, process, STATUS_OK, amount, w, h, Some(&[1, 2, 3]));
                             } else {
@@ -560,6 +870,90 @@ mod tests {
             assert_eq!(img.px, src.px);
         }
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn an_extra_parameter_reaches_the_cook() {
+        let (addr, handle) = serve_reference(1);
+        let src = column();
+        let mut img = src.clone();
+        let mut e = effect_at(addr, 5, 0.0);
+        e.params.get_mut("td.level.brightness").unwrap().value = ParamValue::Float(100.0);
+        apply(&mut img, &e, &cx());
+        assert!(img.get(1, 0)[0] > 0.9, "level brightness lifts a black pixel");
+        assert!(img.get(0, 0)[0] > 0.9, "level brightness lifts the white column too");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn the_default_distortion_slider_is_the_old_amount() {
+        let e = find_effect("touchdesigner").unwrap().instance();
+        assert_eq!(module_wire(&e, 0, Tick::ZERO, None), vec![400]);
+    }
+
+    #[test]
+    fn a_chain_cooks_each_link_from_its_own_parameter() {
+        let (addr, handle) = serve_reference(2);
+        let mut e = effect_at(addr, 0, 0.0);
+        e.params.get_mut("td.chain").unwrap().value = ParamValue::Text(r#"[{"id":1,"module":0},{"id":2,"module":0}]"#.into());
+        e.params.insert(filmcraft_project::effect::link_key(1, "td.distort.shift"), filmcraft_project::Param::new(ParamValue::Float(100.0)));
+        e.params.insert(filmcraft_project::effect::link_key(2, "td.distort.shift"), filmcraft_project::Param::new(ParamValue::Float(100.0)));
+        let src = column();
+        let once = expect(&src, 0, 1000);
+        let twice = expect(&once, 0, 1000);
+        let mut img = src.clone();
+        apply(&mut img, &e, &cx());
+        assert_eq!(img.px, twice.px);
+        assert_ne!(twice.px, once.px, "the second link cooks the first link's picture");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_cable_cooks_the_upstream_module_first() {
+        use filmcraft_project::effect::{CLIP_PORT, OUT_PORT, TdCable, cables_json};
+        let (addr, handle) = serve_reference(2);
+        let mut e = effect_at(addr, 0, 0.0);
+        e.params.get_mut("td.chain").unwrap().value = ParamValue::Text(r#"[{"id":1,"module":8},{"id":2,"module":1}]"#.into());
+        let cables = [TdCable::wire(CLIP_PORT, 2), TdCable::wire(2, 1), TdCable::wire(1, OUT_PORT)];
+        e.params.get_mut("td.cables").unwrap().value = ParamValue::Text(cables_json(&cables));
+        e.params.insert(filmcraft_project::effect::link_key(1, "td.mono.amount"), filmcraft_project::Param::new(ParamValue::Float(100.0)));
+        e.params.insert(filmcraft_project::effect::link_key(2, "td.rgb.offset"), filmcraft_project::Param::new(ParamValue::Float(100.0)));
+        let src = red_column();
+        let split_then_mono = expect(&expect(&src, 1, 1000), 8, 1000);
+        let mono_then_split = expect(&expect(&src, 8, 1000), 1, 1000);
+        let mut img = src;
+        apply(&mut img, &e, &cx());
+        assert_eq!(img.px, split_then_mono.px, "the cable runs RGB Split into Monochrome");
+        assert_ne!(split_then_mono.px, mono_then_split.px, "the two orders are different pictures");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn cook_local_follows_the_cables_without_a_socket() {
+        use filmcraft_project::effect::{CLIP_PORT, OUT_PORT, TdCable, cables_json};
+        let mut e = find_effect("touchdesigner").unwrap().instance();
+        e.params.get_mut("td.chain").unwrap().value = ParamValue::Text(r#"[{"id":1,"module":8},{"id":2,"module":1}]"#.into());
+        let cables = [TdCable::wire(CLIP_PORT, 2), TdCable::wire(2, 1), TdCable::wire(1, OUT_PORT)];
+        e.params.get_mut("td.cables").unwrap().value = ParamValue::Text(cables_json(&cables));
+        e.params.insert(filmcraft_project::effect::link_key(1, "td.mono.amount"), filmcraft_project::Param::new(ParamValue::Float(100.0)));
+        e.params.insert(filmcraft_project::effect::link_key(2, "td.rgb.offset"), filmcraft_project::Param::new(ParamValue::Float(100.0)));
+        let src = red_column().to_rgba8();
+        let split = reference_with(1, 1000, &[1000], 8, 8, &src).unwrap();
+        let both = reference_with(8, 1000, &[1000], 8, 8, &split).unwrap();
+        assert_eq!(cook_local(&src, 8, 8, &e).unwrap(), both);
+        let reversed = reference_with(1, 1000, &[1000], 8, 8, &reference_with(8, 1000, &[1000], 8, 8, &src).unwrap()).unwrap();
+        assert_ne!(both, reversed);
+        e.params.get_mut("td.cables").unwrap().value = ParamValue::Text(cables_json(&[TdCable::wire(CLIP_PORT, OUT_PORT)]));
+        assert_eq!(cook_local(&src, 8, 8, &e).unwrap(), src);
+    }
+
+    fn red_column() -> Image {
+        let mut img = Image::filled(8, 8, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..8 {
+            let i = (y * 8) * 4;
+            img.px[i..i + 4].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+        }
+        img
     }
 
     #[test]
@@ -593,6 +987,13 @@ mod tests {
         assert!(img.get(1, 1)[0] > 0.9, "odd rows sample one pixel to the right");
     }
 
+    fn script_process_names(text: &str) -> Vec<&str> {
+        let start = text.find("PROCESSES = (").expect("process list");
+        let body = &text[start + "PROCESSES = (".len()..];
+        let end = body.find(')').expect("process list end");
+        body[..end].split('"').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, name)| name).collect()
+    }
+
     #[test]
     fn the_touchdesigner_script_uses_this_wire_contract() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/touchdesigner/filmcraft_bridge.py");
@@ -600,8 +1001,10 @@ mod tests {
         assert!(text.contains("FCTD"), "magic");
         assert!(text.contains(&format!("DEFAULT_PORT = {}", filmcraft_project::effect::DEFAULT_PORT)));
         assert!(text.contains("HEADER = 20"));
-        assert!(text.contains("amount * w // 8000"), "shift shared with reference_rgba");
+        assert!(text.contains("_div(amount * w, 8000)"), "shift shared with reference_rgba");
         assert!(text.contains("h // 8"), "distortion band shared with reference_rgba");
+        let names = script_process_names(&text);
+        assert_eq!(names, filmcraft_project::effect::PROCESSES);
         assert!(text.contains("MAX_PIXELS = 1920 * 1080"));
     }
 }

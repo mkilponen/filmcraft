@@ -131,6 +131,10 @@ pub enum Dialog {
     /// Clip Mismatch Warning: the first clip put in an empty sequence doesn't match its settings
     /// (Settings ▸ Timeline ▸ Show Clip Mismatch Warning dialog; `panels::clip_mismatch`).
     ClipMismatch,
+    /// Clip ▸ TouchDesigner…: the chain of modules on the selected video clips.
+    TouchDesigner,
+    /// Clip ▸ Cut 10s and Render…: render the selected clip as 10-second pieces.
+    CutAndRender,
 }
 
 #[derive(Default)]

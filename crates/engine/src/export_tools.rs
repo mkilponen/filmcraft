@@ -728,6 +728,14 @@ fn item_json(s: &Session, it: &QueueItem) -> Value {
     })
 }
 
+/// Queue one ready export of `project` (a snapshot; the session project is not used).
+pub(crate) fn push_ready(s: &mut Session, project: Arc<Project>, seq: ItemId, sequence_name: String, preset: String, settings: ExportSettings) -> Result<u64> {
+    let id = s.export_queue.next_id.checked_add(1).ok_or_else(|| bad("export.queue.add", "the export queue is full"))?;
+    s.export_queue.next_id = id;
+    s.export_queue.items.push(QueueItem { id, sequence: seq, sequence_name, preset, settings, status: QueueStatus::Ready, job: None, error: None, project });
+    Ok(id)
+}
+
 /// Advance the queue: settle finished encodes, start the next ready item. `wait` encodes all of
 /// them now (blocking).
 pub fn pump_queue(s: &mut Session, wait: bool) {

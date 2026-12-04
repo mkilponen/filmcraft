@@ -411,6 +411,44 @@ fn the_clip_menu_label_choices_use_the_user_names() {
     assert_eq!(d.v1(0).label, Label::Iris);
 }
 
+/// Cut 10s and Render asks before writing files, and OK does not cut the clip on the timeline.
+#[test]
+fn cut_ten_seconds_and_render_confirms_then_leaves_the_clip_whole() {
+    let mut d = Driver::new();
+    let c = d.v1(0);
+    let duration = c.duration;
+    let count = d.app().session.active_sequence().unwrap().video_tracks[0].items.len();
+    d.exec("timeline.select", json!({"clips": [c.id.0]}));
+    d.ok("ui.click", json!({"id": format!("timeline.clip.{}", c.id.0), "button": "right"}));
+    d.frames(3);
+    d.click("timeline.clipMenu.clip.cutAndRender");
+    assert!(d.has("cutRender.ok") && d.has("cutRender.cancel") && d.has("cutRender.folder"));
+    d.click("cutRender.ok");
+    assert!(d.has("cutRender.ok"), "OK does nothing until a folder is chosen");
+    d.click("cutRender.cancel");
+    assert!(!d.has("cutRender.ok"));
+    assert_eq!(d.v1(0).duration, duration);
+    assert_eq!(d.app().session.active_sequence().unwrap().video_tracks[0].items.len(), count);
+
+    d.ok("ui.click", json!({"id": format!("timeline.clip.{}", c.id.0), "button": "right"}));
+    d.frames(3);
+    d.click("timeline.clipMenu.clip.cutAndRender");
+    let folder = std::env::temp_dir().join(format!("fc-cut-render-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let picked = folder.to_string_lossy().into_owned();
+    d.app().hooks.pick_folder = Some(Box::new(move || Some(picked.clone())));
+    d.click("cutRender.folder");
+    d.frames(3);
+    d.click("cutRender.ok");
+    assert!(!d.has("cutRender.ok"), "{}", d.app().ui.status);
+    assert_eq!(d.v1(0).duration, duration, "the timeline clip is not cut");
+    assert_eq!(d.app().session.active_sequence().unwrap().video_tracks[0].items.len(), count);
+    assert!(!d.app().session.export_queue.items.is_empty(), "{}", d.app().ui.status);
+    d.exec("export.queue.cancel", json!({"wait": true}));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// #1018: Scene Edit Detection… is in the clip's right-click menu and opens its dialog.
 #[test]
 fn scene_edit_detection_from_the_clip_menu_opens_the_dialog() {

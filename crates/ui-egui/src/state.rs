@@ -607,6 +607,9 @@ pub struct UiState {
     /// Audio Gain dialog draft (mode, dB values).
     #[serde(default)]
     pub audio_gain: AudioGainDraft,
+    /// TouchDesigner chain editor, present while that dialog is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub td_chain: Option<crate::panels::touchdesigner::Draft>,
     /// Add Tracks dialog draft.
     #[serde(default)]
     pub add_tracks: AddTracksDraft,
@@ -1139,6 +1142,7 @@ impl Default for UiState {
             mixer_meter_input_only: false,
             settings: None,
             audio_gain: AudioGainDraft::default(),
+            td_chain: None,
             add_tracks: AddTracksDraft::default(),
             delete_tracks: DeleteTracksDraft::default(),
             caption_export_format: None,

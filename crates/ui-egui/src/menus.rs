@@ -543,6 +543,16 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
             app.ui.mode = Mode::Export;
             return Ok(json!({"mode": "export"}));
         }
+        // Clip ▸ Cut 10s and Render… asks for a folder. With `folder` the engine renders the pieces.
+        "clip.cutAndRender" if params.get("folder").is_none() => {
+            filmcraft_engine::find_command(id).map_or(Ok(()), |c| (c.enabled)(&app.session))?;
+            return crate::panels::cut_render::open(app, ctx);
+        }
+        // Clip ▸ TouchDesigner… opens the chain editor. With `links` the engine command applies it.
+        "clip.touchDesigner" if params.get("links").is_none() => {
+            filmcraft_engine::find_command(id).map_or(Ok(()), |c| (c.enabled)(&app.session))?;
+            return crate::panels::touchdesigner::open(app);
+        }
         // Audio Gain from the menu or G opens the dialog; with params it applies directly.
         "clip.audioGain" if params.as_object().is_none_or(|m| m.is_empty()) => {
             filmcraft_engine::find_command("clip.audioGain").map_or(Ok(()), |c| (c.enabled)(&app.session))?;
